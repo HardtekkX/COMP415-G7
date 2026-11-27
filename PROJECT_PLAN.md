@@ -83,7 +83,26 @@ Measured numbers for 10 features:
 | Logit error after decryption | about 1e-6 |
 | Scorer time for `w · x + b` | about 4 ms in-process (`notebooks/he_params.py`); about 6.4 ms median as measured by the running scoring service (`evaluation/results.md`) |
 
-Stretch goal note: a server-side polynomial sigmoid multiplies ciphertexts, so it would need the relinearisation keys in the scorer context and a longer chain (one extra level per multiplication depth), which means larger keys and ciphertexts. This configuration does not support it.
+Stretch goal note: a server-side polynomial sigmoid multiplies ciphertexts, so it needs the relinearisation keys in the scorer context and a longer chain (one extra level per multiplication depth), which means larger keys and ciphertexts. The configuration above does not support it; it is a second HE profile, see "Poly mode" below.
+
+## Poly mode: sigmoid at the scorer (added 27 November 2026)
+
+`sigmoid_location` in `bank_service/config.toml` (env `BANK_SIGMOID_LOCATION`) picks the mode. `"bank"` (default) is everything above, unchanged. `"scorer"` moves the sigmoid to the scorer as a public polynomial, so the bank decrypts a probability and never sees the logit. Evidence for every choice: `notebooks/sigmoid_poly_spike.py`.
+
+| Choice | Value | Why |
+|---|---|---|
+| Polynomial | degree 5, odd, least squares on [-5, 5]: `p(z) = 0.5 + a1 z + a3 z^3 + a5 z^5`, in `common/sigmoid_poly.json` | Fitted to the sigmoid alone, not to data, so it is public and both parties read it (the bank still never reads `model.json`). `p'` has no real root (9 a3² < 20 a1 a5), so `p` is strictly increasing everywhere; degrees 3 and 7 turn back outside [-R, R] |
+| Decision | bank clamps the decrypted `p` to [0, 1] and compares it with `p(logit(0.25)) = 0.2613` and `p(logit(0.50)) = 0.5` | Because `p` is increasing, this equals the exact sigmoid's decision for every logit (tested on a dense grid over [-20, 20]). The probability shown is approximate (up to 0.012 off the sigmoid on the test rows) |
+| Evaluation | in `y = z / 5`, coefficients `b_k = a_k 5^k` folded into the plaintext weights and bias, manual (no public key on the scorer): `y`, `y² = y·y`, `y⁴ = y²·y²`, then `b1 y + (b3 y) y² + (b5 y) y⁴ + 0.5` | Depth 4, no level for R or the coefficients |
+| HE profile `"poly"` | N = 8192, chain `[40, 34, 34, 34, 34, 42]`, scale 2^34, minimal Galois keys plus relinearisation keys, no secret or public key | Four levels for depth 4; 218-bit bound for 128-bit security |
+| Mask | as in `"logit"`, but uniform in [-2^8, 2^8] | Last prime is 40 bits at scale 2^34. Measured: up to 1024 fine, 1280 broke 30 of 90 decryptions, 2048 all; 2^8 keeps a 5x margin. Slot values are p(partial sums) of size about 1, so the hiding is weaker than in `"logit"` (statistical distance about 4e-3 per slot) but still gives no value, only at best a one-sided bound |
+| Input domain | the bank refuses (422) applicants with a scaled feature outside [-6, 6] (dataset maximum 5.29); the scorer accepts poly contexts only if `abs(b) + 6 · sum(abs(w_i)) <= 30` (now 19.4) | With this chain decryption is correct up to |z| of about 35 and garbage by 64, which valid schema inputs (credit_amount 1,000,000) reach. The bank cannot see z, so the bound is on what it can see |
+
+Profiles: `common/he.py` names both (`"logit"`, `"poly"`). The scorer reads a context's profile from its own parameters (chain, scale, relinearisation keys), shows it in `GET /contexts/summary` and `GET /activity`, and answers 409 to a `POST /score` whose `profile` differs from its context's. The bank keeps one HE key set and cached `context_id` per profile (`keys/` for `"logit"` as before, `keys/poly/` for `"poly"`) and one HMAC key for both, so a person's pseudonym does not depend on the mode.
+
+Model extraction is not harder in poly mode: `p` is public and strictly increasing, so the bank inverts it and recovers the logit (to about 2e-4 near the thresholds), and the same ~11 chosen queries solve for the weights. Poly mode keeps the logit out of the bank's normal output, not out of its reach.
+
+Measured (300 test rows, 13 fresh key sets, in-process): |HE − plaintext polynomial| at most 5.4e-5 (median about 3e-5); 300/300 decisions equal the exact sigmoid's on every key set, as do those for 42 logits over [-20, 20] on 10 of them, the closest row 1.1e-3 from a mapped threshold; scorer compute about 90 ms median (vs about 5 ms); public context 13.6 MB (vs 2.9 MB), ciphertext about 436 KB (vs 235 KB), reply about 94 KB (vs 131 KB). Not yet in `evaluation/`.
 
 ## Repo layout
 
@@ -129,7 +148,7 @@ Response:
 }
 ```
 
-Returns 400 if the bytes are not a valid public CKKS context, including a context that holds a secret key.
+Returns 400 if the bytes are not a valid public CKKS context, including a context that holds a secret key or whose parameters match neither HE profile (`"logit"` or `"poly"`, see "Poly mode"), and for a `"poly"` context if the model does not fit the polynomial's input domain. The scorer reads the profile from the context's parameters and keeps it with the context.
 
 `POST /score`
 
@@ -139,7 +158,8 @@ Request:
 {
   "pseudonym": "64 lowercase hex characters, HMAC-SHA256 of the national ID",
   "context_id": "value returned by POST /contexts",
-  "ciphertext": "base64, encrypted scaled feature vector"
+  "ciphertext": "base64, encrypted scaled feature vector",
+  "profile": "logit | poly (optional, default logit)"
 }
 ```
 
@@ -148,11 +168,12 @@ Response:
 ```json
 {
   "pseudonym": "same value as in the request",
-  "encrypted_logit": "base64, encrypted w · x + b"
+  "encrypted_logit": "base64, encrypted w · x + b (profile logit) or p(w · x + b) (profile poly) in slot 0",
+  "profile": "logit | poly"
 }
 ```
 
-Returns 404 if `context_id` is unknown (for example after a scorer restart or an eviction); the bank then registers its context again and retries. Returns 422 for a wrong vector length or a malformed field, and 400 if the ciphertext cannot be read or scored with that context.
+Returns 409 if `profile` is not the context's profile. Returns 404 if `context_id` is unknown (for example after a scorer restart or an eviction); the bank then registers its context again and retries. Returns 422 for a wrong vector length or a malformed field, and 400 if the ciphertext cannot be read or scored with that context.
 
 The scorer must return the summed logit, not the element-wise products `w_i * x_i`: the bank chooses `x`, so it could divide each product by `x_i` and recover every model weight.
 
@@ -195,9 +216,12 @@ Response:
   "logit": -0.5524,
   "ciphertext_bytes": 235044,
   "encrypted_logit_bytes": 131216,
-  "timings_ms": {"prepare": 0.1, "encrypt": 3.4, "scorer_call": 11.5, "decrypt": 0.4, "total": 15.4}
+  "timings_ms": {"prepare": 0.1, "encrypt": 3.4, "scorer_call": 11.5, "decrypt": 0.4, "total": 15.4},
+  "sigmoid_location": "bank | scorer"
 }
 ```
+
+With `sigmoid_location = "scorer"`, `logit` is `null` (the bank never sees it), `probability_of_default` is the clamped polynomial, and an applicant outside the polynomial's input domain gets 422.
 
 Decision thresholds come from `bank_service/config.toml`: approve below 0.25, reject from 0.50, review in between. Returns 502 if the scoring service fails.
 

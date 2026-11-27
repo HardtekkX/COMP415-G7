@@ -24,11 +24,11 @@ UNKNOWN_CONTEXT_ID = "0" * 32
 
 # Every line the service may log: pseudonyms, context IDs, sizes, timings, status.
 ALLOWED_LOG_LINES = [
-    r"context registered context_id=[0-9a-f]{32} size_bytes=\d+ ms=[\d.]+",
+    r"context registered context_id=[0-9a-f]{32} profile=(logit|poly) size_bytes=\d+ ms=[\d.]+",
     r"context rejected size_bytes=\d+ status=\d{3}",
     r"context evicted context_id=[0-9a-f]{32}",
-    r"score pseudonym=[0-9a-f]{64} context_id=[0-9a-f]{32} ciphertext_bytes=\d+ "
-    r"logit_bytes=\d+ ms=[\d.]+",
+    r"score pseudonym=[0-9a-f]{64} context_id=[0-9a-f]{32} profile=(logit|poly) "
+    r"ciphertext_bytes=\d+ logit_bytes=\d+ ms=[\d.]+",
     r"score rejected pseudonym=[0-9a-f]{64} context_id=[0-9a-f]{32} "
     r"ciphertext_bytes=\d+ status=\d{3}",
 ]
@@ -249,6 +249,7 @@ ACTIVITY_FIELDS = {
     "timestamp": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00",
     "pseudonym": r"[0-9a-f]{64}",
     "context_id": r"[0-9a-f]{32}",
+    "profile": r"logit|poly",
     "ciphertext_bytes": r"\d+",
     "ciphertext_slice": r"[A-Za-z0-9+/]{64}",
     "ciphertext_sha256": r"[0-9a-f]{16}",
@@ -347,7 +348,8 @@ def test_contexts_summary(bank):
     assert summary["max_contexts"] == 2
     assert [c["context_id"] for c in summary["contexts"]] == ids[1:]   # oldest evicted
     for c in summary["contexts"]:
-        assert set(c) == {"context_id", "size_bytes", "registered_at"}
+        assert set(c) == {"context_id", "profile", "size_bytes", "registered_at"}
+        assert c["profile"] == "logit"
         assert c["size_bytes"] == len(bank[1])
 
 

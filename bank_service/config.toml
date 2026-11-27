@@ -9,7 +9,19 @@ keys_dir = "bank_service/keys"
 # Feature order and scaler. The bank never reads training/artifacts/model.json.
 preprocessing_path = "training/artifacts/preprocessing.json"
 
-# p = probability of default, from the decrypted logit.
+# Where the sigmoid runs (env BANK_SIGMOID_LOCATION overrides):
+#   "bank"    the scorer returns the encrypted logit; the bank decrypts it and
+#             applies the exact sigmoid ("logit" HE profile). Default.
+#   "scorer"  the scorer also evaluates the public degree-5 polynomial
+#             common/sigmoid_poly.json ("poly" HE profile); the bank decrypts
+#             p(logit), clamps it to [0, 1] and compares it with the decision
+#             thresholds mapped through the same polynomial. The bank never
+#             sees the logit. Applicants with a scaled feature outside the
+#             polynomial's domain (|x_i| > 6) are refused in this mode.
+sigmoid_location = "bank"
+
+# p = probability of default, from the decrypted logit (in "scorer" mode the
+# bank maps these thresholds through the polynomial; see above).
 #   p <  approve_below          -> approve
 #   approve_below <= p < reject_from -> review
 #   p >= reject_from            -> reject

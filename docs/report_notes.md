@@ -39,8 +39,10 @@ Material for the report that is not in the plan or the README.
     weight and the bias. Encryption cannot prevent this, because the logit is
     the output the bank is meant to get. Countermeasures would be outside the
     cryptography: rate limits and auditing of queries at the scorer, and
-    contractual terms with the bank. Noise on the logit or a server-side
-    polynomial sigmoid would slow extraction, not stop it.
+    contractual terms with the bank. Noise on the logit would slow extraction,
+    not stop it. Poly mode (sigmoid at the scorer) does not even slow it: the
+    polynomial is public and strictly increasing, so the bank inverts it and
+    gets the logit back to about 2e-4.
   - So the precise claim is: *the bank cannot recover the weights from a
     single response, and the bank service never reads `model.json`*. Not "the
     bank cannot learn the weights".
@@ -54,6 +56,38 @@ Material for the report that is not in the plan or the README.
   bureau's customer key) but should be stated. A fresh random pseudonym per
   request would prevent linking, at the cost of the scorer being unable to keep
   any history.
+
+### Poly mode (sigmoid at the scorer)
+
+- **What it buys.** The bank's normal output is a probability, not the logit,
+  and the decision is still exactly the sigmoid's: the degree-5 polynomial is
+  strictly increasing on the whole real line (its derivative has no real root),
+  so thresholding it at p(logit(t)) is the same as thresholding sigmoid at t.
+  Tested on 400,001 logits over [-20, 20] in plaintext, and under HE on all
+  300 test rows with 13 key sets and 42 logits over [-20, 20] with 10 of them
+  (0 flips; closest row 1.1e-3 from a mapped threshold against an HE error of
+  at most 5.4e-5). The HE error depends on the key set; its relative size
+  grows for |z| >= 5 (up to 1.5e-3), far from any threshold.
+- **What it does not buy.** Model extraction: the polynomial is public, so the
+  bank inverts it (see above). The probability shown is the polynomial, up to
+  0.012 off the true sigmoid on the test rows and clamped to [0, 1] beyond
+  about |z| = 4.9.
+- **Cost.** About 90 ms scorer compute per score instead of about 5 ms;
+  public context 13.6 MB instead of 2.9 MB (relinearisation keys and a
+  longer chain); ciphertext about 436 KB instead of 235 KB; reply about 94 KB.
+- **Input domain.** With the poly chain the last prime is 40 bits at scale
+  2^34. Measured: decryption is correct (relative error about 1e-4) up to
+  |z| of about 35, degrades at 40 and is garbage at 64, which the bank's own
+  input schema allows (credit_amount up to 1,000,000). The bank cannot see z,
+  so it refuses applicants with any scaled feature outside [-6, 6] (dataset
+  maximum 5.29), and the scorer accepts poly contexts only if
+  |b| + 6 Σ|w_i| ≤ 30 (19.4 for the current model). Bank mode has no such
+  limit.
+- **Weaker slot mask.** The mask is uniform in [-2^8, 2^8] instead of
+  [-2^20, 2^20] (larger breaks decryption: 1280 already failed 30 of 90
+  trials). Masked slot values are p(partial sums), about 1 in size, so the
+  statistical distance is about 4e-3 per slot instead of 4e-6: still no value,
+  only at best a one-sided bound, and the single-reply attack fails in tests.
 
 ### Accuracy of the numbers
 
@@ -71,9 +105,10 @@ Material for the report that is not in the plan or the README.
   In the committed run over all 300 test rows the decrypted logit was above the
   exact plaintext logit every time, by 1.0e-6 to 1.75e-6 (mean 1.38e-6, standard
   deviation 1.7e-7). The offset is fixed by the key set, not by the
-  applicant: in runs with fresh keys it was sometimes below and sometimes above,
-  with means from 0.8e-6 to 2.6e-6 in size. (An earlier note said "below every
-  time"; that held for one key set only.) Report it as a small bias per key set
+  applicant: it varies by key set, a few e-6 at most, either sign (fresh key
+  sets on 27 November gave means from −3.3e-6 to +1.1e-6, some near zero).
+  (Earlier notes said "below every time" and then "0.8e-6 to 2.6e-6 in size";
+  each held only for the key sets measured then.) Report it as a small bias per key set
   from the CKKS encoding and rescaling, not as noise that averages out over
   applicants. It is far too small to change any decision at the 0.25 / 0.50
   thresholds unless a probability lies within about 1e-6 of a threshold.

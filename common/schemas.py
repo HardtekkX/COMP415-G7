@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, WithJsonSchema
 
@@ -43,6 +43,8 @@ Base64Bytes = Annotated[
 ]
 Pseudonym = Annotated[str, Field(pattern=PSEUDONYM_PATTERN)]
 ContextId = Annotated[str, Field(pattern=CONTEXT_ID_PATTERN)]
+# HE profile (common/he.py): "logit" returns w . x + b, "poly" returns p(w . x + b).
+ProfileName = Literal["logit", "poly"]
 
 
 class _Model(BaseModel):
@@ -60,16 +62,24 @@ class ContextResponse(_Model):
 
 
 class ScoreRequest(_Model):
-    """POST /score: one encrypted, scaled feature vector."""
+    """POST /score: one encrypted, scaled feature vector.
+
+    profile must equal the registered context's profile (else 409), so the
+    bank never reads a logit as a probability or the other way round.
+    """
 
     pseudonym: Pseudonym
     context_id: ContextId
     ciphertext: Base64Bytes
+    profile: ProfileName = "logit"
 
 
 class ScoreResponse(_Model):
+    """encrypted_logit holds w . x + b ("logit") or p(w . x + b) ("poly") in slot 0."""
+
     pseudonym: Pseudonym
     encrypted_logit: Base64Bytes
+    profile: ProfileName = "logit"
 
 
 class HealthResponse(_Model):
@@ -91,6 +101,7 @@ class ActivityRecord(_Model):
     timestamp: str
     pseudonym: Pseudonym
     context_id: ContextId
+    profile: ProfileName
     ciphertext_bytes: int
     ciphertext_slice: Annotated[str, Field(max_length=ACTIVITY_SLICE_CHARS)]
     ciphertext_sha256: Annotated[str, Field(pattern=f"^[0-9a-f]{{{ACTIVITY_FINGERPRINT_HEX}}}$")]
@@ -105,6 +116,7 @@ class ActivityResponse(_Model):
 
 class ContextInfo(_Model):
     context_id: ContextId
+    profile: ProfileName
     size_bytes: int
     registered_at: str
 

@@ -1,0 +1,16 @@
+{
+  "note": "Public. Least-squares odd fit to the standard sigmoid on [-R, R] (common/sigmoid_poly.py, fit_odd). Fitted to the sigmoid alone, not to data; holds nothing about the model. The bank reads it to map its thresholds, the scorer to evaluate p.",
+  "degree": 5,
+  "R": 5.0,
+  "coefficients_z": [
+    0.5,
+    0.22932488823739325,
+    0.0,
+    -0.010258898444101926,
+    0.0,
+    0.0002082677578190802
+  ],
+  "max_abs_scaled_feature": 6.0,
+  "max_abs_logit": 30.0,
+  "domain_note": "Poly mode supports applicants whose scaled features all satisfy |x_i| <= max_abs_scaled_feature (the dataset's largest is 5.29); the scorer accepts poly contexts only if |b| + max_abs_scaled_feature * sum|w_i| <= max_abs_logit. Beyond |z| of about 40 the final 40-bit prime overflows and the decrypted value is garbage."
+}

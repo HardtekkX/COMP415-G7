@@ -2,13 +2,16 @@
 
 POST /apply takes the applicant's national ID and plaintext features. The bank
 scales them, replaces the ID with HMAC-SHA256(bank key, national ID), encrypts,
-calls the scorer, decrypts the logit, applies the sigmoid and decides.
+calls the scorer, decrypts the logit, applies the sigmoid and decides. With
+sigmoid_location = "scorer" the scorer evaluates a polynomial sigmoid instead
+and the bank decrypts the probability (see bank_service/core.py).
 
 Logs only pseudonyms, decisions, sizes and timings (no national IDs, feature
 values, logits or probabilities). Validation errors do not echo input.
 
 Run:  uvicorn bank_service.main:app --port 8000
-Config: bank_service/config.toml (env BANK_SCORER_URL, BANK_KEYS_DIR, BANK_CONFIG)
+Config: bank_service/config.toml (env BANK_SCORER_URL, BANK_KEYS_DIR,
+        BANK_SIGMOID_LOCATION, BANK_CONFIG)
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 
 from bank_service.config import BankConfig
-from bank_service.core import Bank
+from bank_service.core import Bank, OutsidePolyDomain
 from bank_service.schemas import ApplicantFeatures, ApplyRequest, ApplyResponse
 from bank_service.scorer_client import ScorerError
 from common.api import configure_logger, quiet_validation_errors
@@ -52,6 +55,9 @@ def create_app(config: BankConfig | None = None, http: httpx.Client | None = Non
         except ScorerError as exc:
             log.info("apply failed pseudonym=%s reason=scorer", bank.pseudonym(req.national_id))
             raise HTTPException(502, str(exc)) from None
+        except OutsidePolyDomain as exc:
+            log.info("apply failed pseudonym=%s reason=outside_poly_domain", bank.pseudonym(req.national_id))
+            raise HTTPException(422, str(exc)) from None
         return ApplyResponse(**result.__dict__)
 
     return app

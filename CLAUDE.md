@@ -35,18 +35,21 @@ API (see plan; binary values as base64):
 - `POST /contexts` on the scorer with `{context}` (public context, no secret
   key) → `{context_id}`. Registered once; the scorer keeps it in memory (at
   most 100, oldest evicted, so the bank must re-register on a 404). 400 for a
-  context that holds a secret key.
-- `POST /score` on the scorer with `{pseudonym, context_id, ciphertext}` →
-  `{pseudonym, encrypted_logit}`. 404 for an unknown `context_id`, 422 for a
-  wrong vector length or a malformed field (pseudonym must be 64 lowercase hex).
+  context that holds a secret key or matches no HE profile, and for a "poly"
+  context when the model is outside the polynomial's input domain.
+- `POST /score` on the scorer with `{pseudonym, context_id, ciphertext,
+  profile}` (`profile` "logit" or "poly", default "logit") →
+  `{pseudonym, encrypted_logit, profile}`. 404 for an unknown `context_id`, 409
+  for a `profile` other than the context's, 422 for a wrong vector length or a
+  malformed field (pseudonym must be 64 lowercase hex).
 - `GET /health` on both services → `{"status": "ok"}`.
 - Demo only (scorer screen), off with `SCORER_DEMO_ENDPOINTS=false` (then 404):
   `GET /activity` → `{records}`, last 50 successful scores newest first, each
-  `{timestamp, pseudonym, context_id, ciphertext_bytes, ciphertext_slice,
+  `{timestamp, pseudonym, context_id, profile, ciphertext_bytes, ciphertext_slice,
   ciphertext_sha256, result_slice, result_sha256, compute_ms}` (slice = 64
   base64 chars from the middle; sha256 = first 16 hex chars over the raw bytes);
   `GET /contexts/summary` → `{count, max_contexts, contexts: [{context_id,
-  size_bytes, registered_at}]}`.
+  profile, size_bytes, registered_at}]}`.
 
 The scorer returns the summed logit, never element-wise `w_i * x_i` (the bank
 could divide by `x_i` and recover the weights). The reply ciphertext has 4096
@@ -68,8 +71,23 @@ without secret key, public key or relinearisation keys. Lives in `common/he.py`;
 `USE_MINIMAL_GALOIS_KEYS=false` falls back to TenSEAL's `generate_galois_keys()`.
 Measured for 10 features: context 2.9 MB (one-off), ciphertext 235 KB, logit
 error about 1e-6, about 4 ms per score in-process (about 6.4 ms median as
-measured by the running service, see `evaluation/results.md`). A server-side sigmoid (stretch goal)
-would need relinearisation keys and more levels.
+measured by the running service, see `evaluation/results.md`). This is the
+`"logit"` HE profile, used when `sigmoid_location = "bank"` (default).
+
+Poly mode (`sigmoid_location = "scorer"` in `bank_service/config.toml`, env
+`BANK_SIGMOID_LOCATION`; details in the plan, "Poly mode"): `"poly"` profile,
+N=8192, chain `[40, 34, 34, 34, 34, 42]`, scale 2^34, minimal Galois keys plus
+relinearisation keys (no public key: manual evaluation). The scorer evaluates the
+public degree-5 polynomial on R=5 from `common/sigmoid_poly.json` in y = z/5 (1/R
+folded into weights and bias), then masks slots 1.. in [-2^8, 2^8]. The bank
+clamps to [0, 1] and uses thresholds mapped through the polynomial (exact
+sigmoid decisions for every logit, since p is strictly increasing), records
+`sigmoid_location` with each decision, and refuses applicants with a scaled
+feature outside [-6, 6] (422). Measured: error vs the plaintext polynomial at
+most 5.4e-5, about 90 ms per score, context 13.6 MB. The scorer reads a
+context's profile from its parameters and answers 409 to a `POST /score` with
+the other `profile`. Bank keys and cached context_id per profile (`keys/`,
+`keys/poly/`), one HMAC key.
 
 ## Security rules for the code
 
@@ -77,9 +95,9 @@ would need relinearisation keys and more levels.
 - The HMAC key stays in the bank service.
 - The scoring service never receives names, national IDs or plaintext features.
 - The bank service never reads the model weights. Training exports them to `training/artifacts/model.json` (scoring service only); the bank reads only `training/artifacts/preprocessing.json` (feature order and scaler).
-- The scoring service must not log anything except pseudonyms, context IDs (random, issued by the scorer), ciphertext sizes and timings.
-- The bank service must not log national IDs or plaintext feature values. It logs pseudonyms, decisions, sizes and timings only.
-- `GET /activity` and `GET /contexts/summary` on the scorer (demo screen only) expose only what the scorer may log (pseudonyms, context IDs, sizes, timings, timestamps) plus, for each ciphertext received and each encrypted result returned, 64 base64 characters from the middle (encrypted payload, not the serialization header) and the first 16 hex characters of its SHA-256. Never plaintext features, national IDs or decrypted values. They have no authentication; `SCORER_DEMO_ENDPOINTS=false` turns them off (404), and a real deployment would turn them off or put them behind authentication.
+- The scoring service must not log anything except pseudonyms, context IDs (random, issued by the scorer), the HE profile name ("logit" / "poly"), ciphertext sizes and timings.
+- The bank service must not log national IDs or plaintext feature values. It logs pseudonyms, decisions, `sigmoid_location`, sizes and timings only.
+- `GET /activity` and `GET /contexts/summary` on the scorer (demo screen only) expose only what the scorer may log (pseudonyms, context IDs, profile names, sizes, timings, timestamps) plus, for each ciphertext received and each encrypted result returned, 64 base64 characters from the middle (encrypted payload, not the serialization header) and the first 16 hex characters of its SHA-256. Never plaintext features, national IDs or decrypted values. They have no authentication; `SCORER_DEMO_ENDPOINTS=false` turns them off (404), and a real deployment would turn them off or put them behind authentication.
 
 ## Tech stack
 
@@ -102,14 +120,16 @@ Versions are pinned in `requirements.txt`.
 bank_service/       FastAPI app (POST /apply): scaling, pseudonym, encrypt, decrypt, decision;
                     cli.py scores one test-set row; config.toml; keys/ (git-ignored)
 scoring_service/    FastAPI app: load weights, register contexts, encrypted dot product, demo endpoints
-common/             CKKS setup (he.py), shared request and response schemas, FastAPI helpers
+common/             CKKS profiles (he.py), sigmoid_poly.json + .py (public polynomial, poly mode),
+                    shared request and response schemas, FastAPI helpers
 training/           train.py; artifacts/: model.json (scorer), preprocessing.json (bank),
                     metrics.json, test_split.csv (git-ignored)
 ui/                 Streamlit app (app.py): Home, Bank, Scorer and Comparison pages in views/;
                     demo_applicants.py writes the git-ignored demo_applicants.json
 scripts/            setup_demo.py: training, then demo applicants
 evaluation/         run.py (measurements over test_split.csv); results.json, results.md
-notebooks/          he_spike.py (first TenSEAL test), he_params.py (CKKS parameter measurements)
+notebooks/          he_spike.py (first TenSEAL test), he_params.py (CKKS parameter measurements),
+                    sigmoid_poly_spike.py (evidence for the poly-mode parameters)
 tests/              unit, UI and end-to-end tests
 docs/               report notes and drafts
 ```

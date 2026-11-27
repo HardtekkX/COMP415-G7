@@ -19,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 
 from bank_service.config import REPO_ROOT, BankConfig
-from bank_service.core import Bank
+from bank_service.core import Bank, OutsidePolyDomain
 from bank_service.scorer_client import ScorerError
 
 TEST_SPLIT = REPO_ROOT / "training" / "artifacts" / "test_split.csv"
@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     features = {name: row[name] for name in bank.preprocessing.feature_order}
     try:
         result = bank.score(national_id, features)
-    except ScorerError as exc:
+    except (ScorerError, OutsidePolyDomain) as exc:
         print(f"scoring failed: {exc}", file=sys.stderr)
         return 1
 
@@ -67,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"plaintext probability   {plaintext:.6f}   (from test_split.csv)")
     print(f"difference              {abs(result.probability_of_default - plaintext):.2e}")
     print(f"decision                {result.decision}")
+    print(f"sigmoid at              {result.sigmoid_location}")
     print("timings (ms)            " + ", ".join(f"{k} {v:.1f}" for k, v in result.timings_ms.items()))
     return 0
 

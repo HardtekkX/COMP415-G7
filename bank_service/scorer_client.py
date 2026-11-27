@@ -32,8 +32,10 @@ class ScorerClient:
         cache_path: Path,
         http: httpx.Client | None = None,
         timeout: float = 30.0,
+        profile: str = "logit",
     ):
         self.base_url = base_url.rstrip("/")
+        self.profile = profile
         self._public_context = public_context
         self._public_sha256 = hashlib.sha256(public_context).hexdigest()
         self._cache_path = Path(cache_path)
@@ -90,7 +92,10 @@ class ScorerClient:
             return self._context_id
 
     def score(self, pseudonym: str, ciphertext: bytes) -> bytes:
-        """POST /score; returns the encrypted logit. Retries once after a 404."""
+        """POST /score; returns the encrypted result. Retries once after a 404.
+
+        A 409 (context registered for the other profile) is an error, not retried.
+        """
         context_id = self.context_id()
         resp = self._post_score(pseudonym, context_id, ciphertext)
         if resp.status_code == 404:
@@ -101,10 +106,14 @@ class ScorerClient:
         body = ScoreResponse.model_validate(resp.json())
         if body.pseudonym != pseudonym:
             raise ScorerError("scorer answered for a different pseudonym")
+        if body.profile != self.profile:
+            raise ScorerError(f"scorer answered for the {body.profile} profile")
         return body.encrypted_logit
 
     def _post_score(self, pseudonym: str, context_id: str, ciphertext: bytes) -> httpx.Response:
-        req = ScoreRequest(pseudonym=pseudonym, context_id=context_id, ciphertext=ciphertext)
+        req = ScoreRequest(
+            pseudonym=pseudonym, context_id=context_id, ciphertext=ciphertext, profile=self.profile
+        )
         return self._post("/score", req.model_dump(mode="json"))
 
     def _post(self, path: str, body: dict) -> httpx.Response:

@@ -44,9 +44,9 @@ FEATURES = {
 ALLOWED_BANK_LOG_LINES = [
     r"context registered context_id=[0-9a-f]{32} size_bytes=\d+",
     r"context unknown to scorer context_id=[0-9a-f]{32}; registering again",
-    r"apply pseudonym=[0-9a-f]{64} decision=(approve|review|reject) ciphertext_bytes=\d+ "
-    r"logit_bytes=\d+ encrypt_ms=[\d.]+ scorer_ms=[\d.]+ total_ms=[\d.]+",
-    r"apply failed pseudonym=[0-9a-f]{64} reason=scorer",
+    r"apply pseudonym=[0-9a-f]{64} decision=(approve|review|reject) sigmoid_location=(bank|scorer) "
+    r"ciphertext_bytes=\d+ logit_bytes=\d+ encrypt_ms=[\d.]+ scorer_ms=[\d.]+ total_ms=[\d.]+",
+    r"apply failed pseudonym=[0-9a-f]{64} reason=(scorer|outside_poly_domain)",
 ]
 
 

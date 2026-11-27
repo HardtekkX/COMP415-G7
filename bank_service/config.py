@@ -1,4 +1,7 @@
-"""Bank configuration: bank_service/config.toml plus environment overrides."""
+"""Bank configuration: bank_service/config.toml plus environment overrides.
+
+Overrides: BANK_SCORER_URL, BANK_KEYS_DIR, BANK_SIGMOID_LOCATION, BANK_CONFIG (the file).
+"""
 
 from __future__ import annotations
 
@@ -12,6 +15,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.toml"
 
 Decision = Literal["approve", "review", "reject"]
+SigmoidLocation = Literal["bank", "scorer"]
+SIGMOID_LOCATIONS = ("bank", "scorer")
+# The HE profile (common/he.py) each location uses.
+PROFILE_FOR = {"bank": "logit", "scorer": "poly"}
 
 
 @dataclass(frozen=True)
@@ -37,6 +44,15 @@ class BankConfig:
     keys_dir: Path
     preprocessing_path: Path
     thresholds: Thresholds
+    sigmoid_location: SigmoidLocation = "bank"
+
+    def __post_init__(self) -> None:
+        if self.sigmoid_location not in SIGMOID_LOCATIONS:
+            raise ValueError(f"sigmoid_location must be one of {SIGMOID_LOCATIONS}")
+
+    @property
+    def profile(self) -> str:
+        return PROFILE_FOR[self.sigmoid_location]
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> BankConfig:
@@ -51,6 +67,9 @@ class BankConfig:
                 approve_below=float(decision["approve_below"]),
                 reject_from=float(decision["reject_from"]),
             ),
+            sigmoid_location=os.environ.get(
+                "BANK_SIGMOID_LOCATION", data.get("sigmoid_location", "bank")
+            ).strip().lower(),
         )
 
 

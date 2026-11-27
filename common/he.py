@@ -1,20 +1,27 @@
 """CKKS configuration and helpers shared by the bank and the scoring service.
 
-Chosen configuration (see PROJECT_PLAN.md, "CKKS configuration"):
-  N = 8192, coefficient chain [60, 40, 60], scale 2^40, Galois keys only for
-  the rotation steps the encrypted sum needs, and a scorer context with
-  Galois keys only (no secret, public or relinearisation keys).
+Two named profiles (see PROJECT_PLAN.md, "CKKS configuration"), both N = 8192
+with Galois keys only for the rotation steps the encrypted sum needs, and a
+scorer context without secret or public key:
 
-The scorer computes w . x + b: one ciphertext x plaintext multiply (uses the
-single 40-bit level), a rotate-and-add sum, and a plaintext add. The sigmoid
-runs at the bank after decryption.
+  "logit"  chain [60, 40, 60], scale 2^40, no relinearisation keys. The scorer
+           computes w . x + b: one ciphertext x plaintext multiply (the single
+           40-bit level), a rotate-and-add sum and a plaintext add. The sigmoid
+           runs at the bank after decryption (sigmoid_location = "bank").
+  "poly"   chain [40, 34, 34, 34, 34, 42], scale 2^34, relinearisation keys.
+           The scorer also evaluates the public degree-5 sigmoid polynomial
+           (common/sigmoid_poly.json), depth 4 (sigmoid_location = "scorer").
+
+A context's profile is read from its own parameters (context_profile), so a
+label cannot disagree with the keys.
 
 Usage:
     bank_ctx, public_ctx = make_contexts(n_features)      # bank, at startup
     scorer_ctx = load_public_context(public_ctx)          # scorer, POST /contexts
     ct = encrypt_vector(bank_ctx, x)                       # bank
-    out = encrypted_logit(scorer_ctx, ct, w, b)            # scorer
-    logit = decrypt_logit(bank_ctx, out)                   # bank
+    out = encrypted_logit(scorer_ctx, ct, w, b)            # scorer ("logit")
+    out = encrypted_sigmoid_poly(scorer_ctx, ct, w, b, p)  # scorer ("poly")
+    value = decrypt_logit(bank_ctx, out)                   # bank: slot 0
 """
 
 from __future__ import annotations
@@ -23,14 +30,33 @@ import math
 import os
 import secrets
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 import tenseal as ts
 import tenseal.sealapi as sealapi  # noqa: F401  registers SEAL types (GaloisTool) used below
 
+from common.sigmoid_poly import SigmoidPoly
+
 POLY_MODULUS_DEGREE = 8192
-COEFF_MOD_BIT_SIZES = (60, 40, 60)
-GLOBAL_SCALE_BITS = 40
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    coeff_mod_bit_sizes: tuple[int, ...]   # data primes, then the special prime
+    scale_bits: int
+    relin_keys: bool                       # needed for ciphertext x ciphertext
+    mask_bound: float                      # see "Masking" below
+
+
+LOGIT = Profile("logit", (60, 40, 60), 40, relin_keys=False, mask_bound=2.0**20)
+POLY = Profile("poly", (40, 34, 34, 34, 34, 42), 34, relin_keys=True, mask_bound=2.0**8)
+PROFILES = {p.name: p for p in (LOGIT, POLY)}
+
+# The logit profile's values under their old names.
+COEFF_MOD_BIT_SIZES = LOGIT.coeff_mod_bit_sizes
+GLOBAL_SCALE_BITS = LOGIT.scale_bits
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -71,23 +97,25 @@ def _replace_with_minimal_galois_keys(ctx: ts.Context, steps: list[int]) -> None
 
 
 def make_contexts(
-    n_features: int, minimal_galois_keys: bool | None = None
+    n_features: int, minimal_galois_keys: bool | None = None, profile: str = "logit"
 ) -> tuple[ts.Context, bytes]:
     """Build the bank's private context and the serialised public context.
 
     Returns (bank_ctx, public_ctx_bytes). bank_ctx holds the secret key and must
     stay in the bank service. public_ctx_bytes is what POST /contexts sends:
-    Galois keys only, no secret, public or relinearisation keys.
+    Galois keys, plus relinearisation keys for the "poly" profile; never the
+    secret or public key.
     """
     if minimal_galois_keys is None:
         minimal_galois_keys = USE_MINIMAL_GALOIS_KEYS
+    prof = PROFILES[profile]
 
     ctx = ts.context(
         ts.SCHEME_TYPE.CKKS,
         poly_modulus_degree=POLY_MODULUS_DEGREE,
-        coeff_mod_bit_sizes=list(COEFF_MOD_BIT_SIZES),
+        coeff_mod_bit_sizes=list(prof.coeff_mod_bit_sizes),
     )
-    ctx.global_scale = 2**GLOBAL_SCALE_BITS
+    ctx.global_scale = 2**prof.scale_bits
     # Allocates the context's Galois key object (~80 ms); the minimal path then
     # overwrites its contents.
     ctx.generate_galois_keys()
@@ -98,7 +126,7 @@ def make_contexts(
         save_public_key=False,
         save_secret_key=False,
         save_galois_keys=True,
-        save_relin_keys=False,
+        save_relin_keys=prof.relin_keys,
     )
     return ctx, public
 
@@ -139,6 +167,25 @@ def load_public_context(public_ctx: bytes) -> ts.Context:
     return ctx
 
 
+def context_profile(ctx: ts.Context) -> str:
+    """The profile whose parameters ctx has; ValueError if none matches.
+
+    Compares the full coefficient chain (special prime included), the global
+    scale and whether relinearisation keys are present.
+    """
+    chain = tuple(
+        q.bit_count() for q in ctx.data.seal_context().key_context_data().parms().coeff_modulus()
+    )
+    for prof in PROFILES.values():
+        if (
+            chain == prof.coeff_mod_bit_sizes
+            and ctx.global_scale == 2.0**prof.scale_bits
+            and ctx.has_relin_keys() == prof.relin_keys
+        ):
+            return prof.name
+    raise ValueError("context matches no HE profile")
+
+
 def encrypt_vector(bank_ctx: ts.Context, x: Sequence[float]) -> bytes:
     return ts.ckks_vector(bank_ctx, list(map(float, x))).serialize()
 
@@ -169,7 +216,50 @@ def encrypted_logit(
     if enc_x.size() != len(weights):
         raise ValueError(f"ciphertext has {enc_x.size()} slots, model has {len(weights)} weights")
     out = enc_x.dot(list(map(float, weights))) + float(bias)
-    return mask_extra_slots(scorer_ctx, out.serialize()) if mask else out.serialize()
+    return mask_extra_slots(scorer_ctx, out.serialize(), LOGIT.mask_bound) if mask else out.serialize()
+
+
+def encrypted_sigmoid_poly(
+    scorer_ctx: ts.Context,
+    ciphertext: bytes | ts.CKKSVector,
+    weights: Sequence[float],
+    bias: float,
+    poly: SigmoidPoly,
+    mask: bool = True,
+) -> bytes:
+    """Scorer side ("poly" profile): p(w . x + b) on the ciphertext, slot 0 only.
+
+    Manual evaluation in y = z / R with p(z) = sum b_k y^k, b_k = a_k R^k
+    (no public key needed, unlike TenSEAL's polyval). A scaled logit
+    b_k y = (b_k w / R) . x + b_k b / R is just another dot product with
+    scaled plaintext weights, so neither R nor the coefficients cost a level:
+        y, b1 y, b3 y, b5 y   level 1 (plaintext multiply each)
+        y2 = y * y            level 2
+        y4 = y2 * y2          level 3
+        (b3 y) y2, (b5 y) y4  level 3 and 4
+    Odd powers only (a0 = 0.5, a2 = a4 = 0). Then the slots other than slot 0
+    are masked as in the logit profile.
+    """
+    if poly.degree != 5 or any(poly.coefficients[k] for k in (2, 4)):
+        raise ValueError("expected an odd degree-5 polynomial")
+    enc_x = (
+        ciphertext
+        if isinstance(ciphertext, ts.CKKSVector)
+        else load_ciphertext(scorer_ctx, ciphertext)
+    )
+    if enc_x.size() != len(weights):
+        raise ValueError(f"ciphertext has {enc_x.size()} slots, model has {len(weights)} weights")
+    w = np.asarray(weights, dtype=float)
+    b0, b1, _, b3, _, b5 = poly.y_coefficients()
+
+    def lin(a: float) -> ts.CKKSVector:   # a * y, folded into the weights
+        return enc_x.dot((a / poly.R * w).tolist()) + a * float(bias) / poly.R
+
+    y = lin(1.0)
+    y2 = y * y
+    y4 = y2 * y2
+    out = (lin(b1) + lin(b3) * y2 + lin(b5) * y4 + float(b0)).serialize()
+    return mask_extra_slots(scorer_ctx, out, POLY.mask_bound) if mask else out
 
 
 # --- Masking the slots the bank does not read ---------------------------------
@@ -180,9 +270,9 @@ def encrypted_logit(
 # b + sum_{i >= j} w_i x_i (and the slots before slot 0, cyclically, hold
 # prefix sums): adjacent slots differ by w_j x_j, and the bank knows x_j. So
 # before replying, the scorer adds a fresh plaintext that is 0 in slot 0 and
-# uniform in [-MASK_BOUND, MASK_BOUND] in every other slot.
+# uniform in [-M, M] in every other slot, M = the profile's mask_bound.
 #
-# MASK_BOUND = 2^20. Lower limit: a uniform mask on [-M, M] hides a value v
+# "logit" profile, M = 2^20. Lower limit: a uniform mask on [-M, M] hides a value v
 # with statistical distance |v| / M per slot. Partial sums of honestly scaled
 # inputs are at most 4.4 in size over all 1000 German Credit rows, so the
 # distance is about 4e-6 per slot. Upper limit: after the multiply and rescale
@@ -199,7 +289,15 @@ def encrypted_logit(
 # but it gets the exact logit anyway, and a linear model whose logit is
 # returned can be extracted from about n_features + 1 chosen queries (see
 # docs/report_notes.md). Masking closes the single-response leak only.
-MASK_BOUND = 2.0**20
+#
+# "poly" profile, M = 2^8. Slot j holds p((partial sum_j + b) / R) instead, at
+# most about 1.1 in size for honestly scaled inputs (statistical distance
+# about 4e-3 per slot: a coarse one-sided bound at best, never a value). The
+# last prime is 40 bits at scale 2^34, so the room is far smaller: measured
+# with 30 fresh masks each on replies for logits -20, 0 and 20 (slot 0 up to
+# p(20) = 589), M up to 1024 left slot 0 within 4e-9 of the unmasked value,
+# 1280 broke 30 of 90 decryptions, 2048 all of them. 2^8 keeps a 5x margin.
+MASK_BOUND = LOGIT.mask_bound
 _SIZES_ONE = b"\x0a\x01\x01"     # CKKSVectorProto field 1 (packed sizes) = [1]
 
 
@@ -225,8 +323,12 @@ def random_mask(n_slots: int, bound: float = MASK_BOUND) -> list[float]:
     return mask.tolist()
 
 
-def mask_extra_slots(scorer_ctx: ts.Context, encrypted: bytes, bound: float = MASK_BOUND) -> bytes:
+def mask_extra_slots(
+    scorer_ctx: ts.Context, encrypted: bytes, bound: float | None = None
+) -> bytes:
     """Scorer side: add random_mask() to a serialised size-1 CKKSVector.
+
+    bound defaults to the mask_bound of scorer_ctx's profile.
 
     TenSEAL only adds a plaintext of the vector's own size, and a size-1
     vector's ciphertext() is a copy, so the size recorded in the
@@ -236,6 +338,8 @@ def mask_extra_slots(scorer_ctx: ts.Context, encrypted: bytes, bound: float = MA
     """
     if not encrypted.startswith(_SIZES_ONE):
         raise ValueError("expected a serialised CKKSVector of size 1")
+    if bound is None:
+        bound = PROFILES[context_profile(scorer_ctx)].mask_bound
     n_slots = POLY_MODULUS_DEGREE // 2
     wide = ts.ckks_vector_from(scorer_ctx, _sizes_field(n_slots) + encrypted[len(_SIZES_ONE):])
     wide.add_(random_mask(n_slots, bound))
@@ -247,4 +351,5 @@ def mask_extra_slots(scorer_ctx: ts.Context, encrypted: bytes, bound: float = MA
 
 
 def decrypt_logit(bank_ctx: ts.Context, encrypted: bytes) -> float:
+    """Bank side: slot 0 of the reply (the logit, or p(logit) in poly mode)."""
     return ts.ckks_vector_from(bank_ctx, encrypted).decrypt()[0]

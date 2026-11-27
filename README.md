@@ -105,13 +105,24 @@ As of 17 November 2026. Built and tested (169 tests):
 
 The remaining error is not random noise: within one key set the decrypted logit
 is off from the exact plaintext logit by almost the same amount on every row
-(1.4e-6 above it in the committed run, spread 1.7e-7). The size and sign of that
-offset change with each fresh key set (seen from 0.8e-6 to 2.6e-6, either sign).
+(1.4e-6 above it in the committed run, spread 1.7e-7). The offset varies by key
+set: a few e-6 at most, either sign, sometimes near zero.
+
+Poly mode (`sigmoid_location = "scorer"` in `bank_service/config.toml` or
+`BANK_SIGMOID_LOCATION=scorer` for the bank; the scorer needs nothing) moves the
+sigmoid to the scorer as a public degree-5 polynomial, so the bank decrypts a
+probability instead of the logit. Decisions equal the exact sigmoid's (the
+polynomial is strictly increasing and the bank maps its thresholds through it);
+the shown probability is approximate (up to 0.012 off on the test rows). It
+costs about 90 ms per score and a 13.6 MB context, refuses applicants with a
+scaled feature outside [-6, 6], and does not make model extraction harder. See
+"Poly mode" in [PROJECT_PLAN.md](PROJECT_PLAN.md).
 
 Security rules covered by tests: the scorer never holds a secret key, the bank
 never reads the weights, neither service logs national IDs or feature values,
-and the scorer masks every slot of its reply except slot 0, so the bank cannot
-recover the weights from a single response (`tests/test_slot_leak.py`). This is
+and the scorer masks every slot of its reply except slot 0 in both modes, so the
+bank cannot recover the weights from a single response (`tests/test_slot_leak.py`,
+`tests/test_poly_mode.py`). This is
 not the same as the bank being unable to learn the weights: the logit of a
 linear model is what the bank decrypts, so about 11 chosen queries
 (features + 1) still extract the model. That is out of scope for HE and would

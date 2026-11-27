@@ -39,7 +39,8 @@ class ApplyResponse(_Model):
     pseudonym: str
     probability_of_default: float
     decision: Literal["approve", "review", "reject"]
-    logit: float
+    logit: float | None              # None when the sigmoid ran at the scorer
     ciphertext_bytes: int
     encrypted_logit_bytes: int
     timings_ms: dict[str, float]
+    sigmoid_location: Literal["bank", "scorer"]

@@ -129,7 +129,10 @@ def test_logs_hold_no_national_ids_or_features(services, applicants):
         assert "credit_amount" not in text and "duration_months" not in text
     for line in bank.log().splitlines():
         if " bank_service apply " in line:
-            assert re.search(r"apply pseudonym=[0-9a-f]{64} decision=\w+ ciphertext_bytes=\d+ ", line)
+            assert re.search(
+                r"apply pseudonym=[0-9a-f]{64} decision=\w+ sigmoid_location=bank ciphertext_bytes=\d+ ",
+                line,
+            )
 
 
 def test_bank_reregisters_after_scorer_restart(services, applicants):
@@ -154,3 +157,47 @@ def test_cli_scores_one_applicant(services, applicants):
     encrypted = float(re.search(r"encrypted probability\s+([\d.]+)", result.stdout).group(1))
     assert encrypted == pytest.approx(float(row["plaintext_probability"]), abs=TOLERANCE)
     assert fake_national_id(int(row["row_id"])) in result.stdout   # shown to the operator only
+
+
+# --- poly mode: sigmoid at the scorer ------------------------------------------
+
+POLY_TOLERANCE = 1e-4   # measured |HE - plaintext polynomial| max 5.4e-5 over 300 rows
+
+
+@pytest.fixture(scope="module")
+def poly_services(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("e2e_poly")
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    scorer = Service("scoring_service.main:app", free_port(), env, tmp / "scorer.log")
+    bank_env = {**env, "BANK_SCORER_URL": scorer.url, "BANK_KEYS_DIR": str(tmp / "keys"),
+                "BANK_SIGMOID_LOCATION": "scorer"}
+    bank = Service("bank_service.main:app", free_port(), bank_env, tmp / "bank.log")
+    scorer.start()
+    bank.start()
+    yield scorer, bank
+    bank.stop()
+    scorer.stop()
+
+
+def test_poly_mode_end_to_end(poly_services, applicants):
+    import math
+
+    from common.sigmoid_poly import SigmoidPoly
+
+    poly = SigmoidPoly.load()
+    scorer, bank = poly_services
+    thresholds = Thresholds(0.25, 0.50)
+    errors = []
+    for _, row in applicants.iterrows():
+        body = apply(bank, row)
+        p_exact = float(row["plaintext_probability"])
+        expected = min(1.0, max(0.0, poly(math.log(p_exact / (1 - p_exact)))))
+        errors.append(abs(body["probability_of_default"] - expected))
+        assert body["probability_of_default"] == pytest.approx(expected, abs=POLY_TOLERANCE), row["row_id"]
+        assert body["decision"] == thresholds.decide(p_exact), row["row_id"]
+        assert body["sigmoid_location"] == "scorer" and body["logit"] is None
+    print(f"\npoly mode: {N_APPLICANTS} applicants, max |encrypted - plaintext polynomial| = {max(errors):.2e}")
+    assert scorer.log().count("profile=poly") == N_APPLICANTS + 1     # one registration
+    for line in bank.log().splitlines():
+        if " bank_service apply " in line:
+            assert "sigmoid_location=scorer" in line
