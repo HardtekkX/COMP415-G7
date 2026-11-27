@@ -81,7 +81,7 @@ Measured numbers for 10 features:
 | Public context sent to the scorer | 2.9 MB, once per bank (`POST /contexts`) |
 | Ciphertext per request | 235 KB |
 | Logit error after decryption | about 1e-6 |
-| Scorer time for `w · x + b` | about 4 ms in-process (`notebooks/he_params.py`); about 6.4 ms median as measured by the running scoring service (`evaluation/results.md`) |
+| Scorer time for `w · x + b` | about 4 ms in-process (`notebooks/he_params.py`); about 6.6 ms median as measured by the running scoring service, masking included (`evaluation/results.md`) |
 
 Stretch goal note: a server-side polynomial sigmoid multiplies ciphertexts, so it needs the relinearisation keys in the scorer context and a longer chain (one extra level per multiplication depth), which means larger keys and ciphertexts. The configuration above does not support it; it is a second HE profile, see "Poly mode" below.
 
@@ -102,7 +102,9 @@ Profiles: `common/he.py` names both (`"logit"`, `"poly"`). The scorer reads a co
 
 Model extraction is not harder in poly mode: `p` is public and strictly increasing, so the bank inverts it and recovers the logit (to about 2e-4 near the thresholds), and the same ~11 chosen queries solve for the weights. Poly mode keeps the logit out of the bank's normal output, not out of its reach.
 
-Measured (300 test rows, 13 fresh key sets, in-process): |HE − plaintext polynomial| at most 5.4e-5 (median about 3e-5); 300/300 decisions equal the exact sigmoid's on every key set, as do those for 42 logits over [-20, 20] on 10 of them, the closest row 1.1e-3 from a mapped threshold; scorer compute about 90 ms median (vs about 5 ms); public context 13.6 MB (vs 2.9 MB), ciphertext about 436 KB (vs 235 KB), reply about 94 KB (vs 131 KB). Not yet in `evaluation/`.
+Measured by `evaluation/run.py` (300 test rows through both running services, `evaluation/results.md`): |HE − plaintext polynomial| at most 4.2e-5, up to 0.012 off the exact sigmoid, 300/300 decisions equal the exact sigmoid's; scorer HE compute 92 ms median (6.6 ms with the sigmoid at the bank), 112 ms per applicant inside the bank (18 ms); public context 13.6 MB (2.9 MB), ciphertext 437 KB (235 KB), reply 94 KB (131 KB); first request 1.7 s client round trip, which includes the bank creating its poly keys and registering the 13.6 MB context. In-process over 13 fresh key sets: HE error at most 5.4e-5, 300/300 decisions on every key set, as for 42 logits over [-20, 20] on 10 of them; the closest row is 1.1e-3 from a mapped threshold.
+
+The bank's `POST /apply` takes an optional `"sigmoid_location": "bank" | "scorer"` that overrides the configured mode for that request (the UI's toggle uses it); the bank keeps one `Bank` per mode and creates the other mode's keys on first use.
 
 ## Repo layout
 

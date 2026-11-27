@@ -16,10 +16,13 @@ Config: bank_service/config.toml (env BANK_SCORER_URL, BANK_KEYS_DIR,
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import threading
 
 import httpx
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 
 from bank_service.config import BankConfig
 from bank_service.core import Bank, OutsidePolyDomain
@@ -32,7 +35,23 @@ log = logging.getLogger("bank_service")
 
 
 def create_app(config: BankConfig | None = None, http: httpx.Client | None = None) -> FastAPI:
-    bank = Bank.from_config(config or BankConfig.load(), http=http)
+    config = config or BankConfig.load()
+    bank = Bank.from_config(config, http=http)
+    # One Bank per sigmoid location: its own HE keys and cached context_id
+    # (bank_service/keys.py). The configured one is built now; the other on
+    # the first request that asks for it (POST /apply with sigmoid_location).
+    banks = {config.sigmoid_location: bank}
+    banks_lock = threading.Lock()
+
+    def bank_for(location: str | None) -> Bank:
+        location = location or config.sigmoid_location
+        with banks_lock:
+            if location not in banks:
+                banks[location] = Bank.from_config(
+                    dataclasses.replace(config, sigmoid_location=location), http=http
+                )
+            return banks[location]
+
     fields = list(ApplicantFeatures.model_fields)
     if fields != bank.preprocessing.feature_order:
         raise RuntimeError(
@@ -42,6 +61,7 @@ def create_app(config: BankConfig | None = None, http: httpx.Client | None = Non
 
     app = FastAPI(title="Bank service")
     app.state.bank = bank
+    app.state.banks = banks
     quiet_validation_errors(app)
 
     @app.get("/health", response_model=HealthResponse)
@@ -50,6 +70,7 @@ def create_app(config: BankConfig | None = None, http: httpx.Client | None = Non
 
     @app.post("/apply", response_model=ApplyResponse)
     def apply(req: ApplyRequest) -> ApplyResponse:
+        bank = bank_for(req.sigmoid_location)
         try:
             result = bank.score(req.national_id, req.features.model_dump())
         except ScorerError as exc:
@@ -57,7 +78,13 @@ def create_app(config: BankConfig | None = None, http: httpx.Client | None = Non
             raise HTTPException(502, str(exc)) from None
         except OutsidePolyDomain as exc:
             log.info("apply failed pseudonym=%s reason=outside_poly_domain", bank.pseudonym(req.national_id))
-            raise HTTPException(422, str(exc)) from None
+            # Feature names and the limit only, never the values.
+            return JSONResponse(status_code=422, content={
+                "detail": str(exc),
+                "reason": "outside_poly_domain",
+                "fields": [f"body.features.{name}" for name in exc.features],
+                "max_abs_scaled_feature": exc.limit,
+            })
         return ApplyResponse(**result.__dict__)
 
     return app

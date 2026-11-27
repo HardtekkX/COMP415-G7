@@ -18,11 +18,15 @@ PAGE = "views/scorer.py"
 CTX = "c0ffee" + "0" * 26
 
 
-def record(i: int) -> dict:
+POLY_CTX = "beef" + "1" * 28
+
+
+def record(i: int, profile: str = "logit") -> dict:
     return {
         "timestamp": f"2026-11-16T19:00:{i:02d}.123+00:00",
         "pseudonym": f"{i:02x}" * 32,
-        "context_id": CTX,
+        "context_id": POLY_CTX if profile == "poly" else CTX,
+        "profile": profile,
         "ciphertext_bytes": 235_000 + i,
         "ciphertext_slice": f"CT{i}" + "A" * 50,
         "ciphertext_sha256": f"{i:x}" * 16,
@@ -35,7 +39,7 @@ def record(i: int) -> dict:
 class FakeScorer:
     def __init__(self):
         self.records = [record(3), record(2), record(1)]     # newest first, as served
-        self.contexts = [{"context_id": CTX, "size_bytes": 2_912_345,
+        self.contexts = [{"context_id": CTX, "profile": "logit", "size_bytes": 2_912_345,
                           "registered_at": "2026-11-16T18:59:00.000+00:00"}]
         self.status = 200
         self.paths: list[str] = []
@@ -78,8 +82,9 @@ def test_table_lists_requests_newest_first(fake_scorer):
     at = open_page()
     [table] = at.dataframe
     df = table.value
-    assert list(df.columns) == ["Time", "Pseudonym", "Context ID", "Ciphertext", "Ciphertext SHA-256",
-                                "Compute (ms)"]
+    assert list(df.columns) == ["Time", "Pseudonym", "Context ID", "Profile", "Returned", "Ciphertext",
+                                "Ciphertext SHA-256", "Compute (ms)"]
+    assert list(df["Returned"]) == ["encrypted logit"] * 3
     assert list(df["Ciphertext SHA-256"]) == [r["ciphertext_sha256"] for r in fake_scorer.records]
     assert list(df["Pseudonym"]) == [r["pseudonym"][:16] + "…" for r in fake_scorer.records]
     assert list(df["Context ID"]) == [CTX] * 3
@@ -101,7 +106,7 @@ def test_newest_request_slices_shown_by_default(fake_scorer):
 
 def test_summary_line(fake_scorer):
     text = page_text(open_page())
-    assert "**1 public context registered** (max 100) · 2.9 MB" in text
+    assert "**1 public context registered** (max 100) · 2.9 MB (logit)" in text
     assert "no secret key" in text
 
 
@@ -158,3 +163,24 @@ def test_never_calls_the_bank_or_shows_demo_plaintext(fake_scorer):
         for a in json.loads(path.read_text())["applicants"]:
             assert a["national_id"] not in text and a["label"] not in text
             assert f"{a['features']['credit_amount']:,}" not in text
+
+
+def test_each_request_shows_its_profile_and_what_came_back(fake_scorer):
+    fake_scorer.records = [record(5, "poly"), record(4, "logit")]
+    fake_scorer.contexts.append({"context_id": POLY_CTX, "profile": "poly", "size_bytes": 13_571_086,
+                                 "registered_at": "2026-11-16T19:00:01.000+00:00"})
+    at = open_page()
+    df = at.dataframe[0].value
+    assert list(df["Profile"]) == ["poly (sigmoid here)", "logit (sigmoid at the bank)"]
+    assert list(df["Returned"]) == ["encrypted probability", "encrypted logit"]
+    text = page_text(at)
+    assert "**Returned: encrypted probability**" in text          # newest is shown first
+    assert "profile **poly**" in text
+    assert "**2 public contexts registered** (max 100) · 2.9 MB (logit), 13.6 MB (poly)" in text
+
+
+def test_selected_logit_request_is_labelled_encrypted_logit(fake_scorer):
+    fake_scorer.records = [record(5, "logit")]
+    text = page_text(open_page())
+    assert "**Returned: encrypted logit**" in text
+    assert "**Returned: encrypted probability**" not in text

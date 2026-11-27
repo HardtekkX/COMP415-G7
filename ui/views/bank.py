@@ -2,6 +2,9 @@
 
 This is the bank's own view, so it shows the national ID and the plaintext
 features. The "What left the bank" box shows what actually went to the scorer.
+The Sigmoid location toggle picks, per request, whether the scorer returns the
+encrypted logit (exact sigmoid at the bank) or the encrypted polynomial
+sigmoid (the bank never has a logit).
 
 Double-submit guard: the submit button's key carries a generation number that
 changes when a request is accepted. A second click sent from the old button
@@ -17,13 +20,24 @@ import statistics
 
 import streamlit as st
 
-from ui.client import BANK, ApplyError, apply, require_demo_data, require_service
+from ui.client import (
+    BANK,
+    POLY_MAX_ERROR_TEXT,
+    SIGMOID_LOCATION_LABELS,
+    SIGMOID_LOCATIONS,
+    ApplyError,
+    apply,
+    require_demo_data,
+    require_service,
+)
 from ui.features import FEATURES
 
-# Measured on the dev laptop: the scorer call is about 11-14 ms; the first
-# call after the scorer starts also uploads the 2.9 MB public context and
-# takes about 145 ms. Used until this session has its own measurements.
-TYPICAL_SCORER_CALL_MS = 15.0
+# Measured on the dev laptop (evaluation/results.md): the scorer call is about
+# 12-14 ms with the sigmoid at the bank and about 100 ms with it at the scorer.
+# The first call after the scorer starts also uploads the public context (2.9 MB
+# or 13.6 MB). Used until this session has its own measurements, per mode.
+TYPICAL_SCORER_CALL_MS = {"bank": 15.0, "scorer": 110.0}
+CONTEXT_SIZE_TEXT = {"bank": "about 2.9 MB", "scorer": "about 13.6 MB"}
 SLOW_FACTOR = 3.0
 SLOW_MIN_EXTRA_MS = 50.0
 
@@ -32,13 +46,22 @@ DECISION_STYLE = {
     "review": ("orange", "🔎", "Review"),
     "reject": ("red", "⛔", "Reject"),
 }
-STEP_LABELS = [
-    ("prepare", "Prepare (scale features, compute pseudonym)"),
-    ("encrypt", "Encrypt (CKKS)"),
-    ("scorer_call", "Scorer call (network + encrypted dot product)"),
-    ("decrypt", "Decrypt, sigmoid, decision"),
-    ("total", "Total"),
-]
+STEP_LABELS = {
+    "bank": [
+        ("prepare", "Prepare (scale features, compute pseudonym)"),
+        ("encrypt", "Encrypt (CKKS)"),
+        ("scorer_call", "Scorer call (network + encrypted dot product)"),
+        ("decrypt", "Decrypt, sigmoid, decision"),
+        ("total", "Total"),
+    ],
+    "scorer": [
+        ("prepare", "Prepare (scale features, compute pseudonym)"),
+        ("encrypt", "Encrypt (CKKS)"),
+        ("scorer_call", "Scorer call (network + encrypted dot product + polynomial)"),
+        ("decrypt", "Decrypt, clamp, decision"),
+        ("total", "Total"),
+    ],
+}
 
 S = st.session_state
 
@@ -76,13 +99,14 @@ def on_submit(generation: int) -> None:
     S.bank_request = {
         "national_id": national_id,
         "features": {f.name: int(S[feature_key(f.name)]) for f in FEATURES},
+        "sigmoid_location": S.bank_sigmoid_location,
     }
 
 
-def is_slow(scorer_ms: float) -> tuple[bool, float]:
-    """(slow, usual_ms): slow means well above this session's usual scorer call."""
-    history = S.bank_scorer_ms
-    usual = statistics.median(history) if history else TYPICAL_SCORER_CALL_MS
+def is_slow(scorer_ms: float, location: str) -> tuple[bool, float]:
+    """(slow, usual_ms): slow means well above this session's usual scorer call in this mode."""
+    history = S.bank_scorer_ms.get(location, [])
+    usual = statistics.median(history) if history else TYPICAL_SCORER_CALL_MS[location]
     slow = scorer_ms >= SLOW_FACTOR * usual and scorer_ms >= usual + SLOW_MIN_EXTRA_MS
     return slow, usual
 
@@ -91,8 +115,9 @@ def run_request() -> None:
     """Send the pending request. Only session_state is touched between the
     HTTP call returning and the state being saved, so a rerun cannot cut in."""
     request = S.bank_request
+    location = request["sigmoid_location"]
     try:
-        response, error = apply(request["national_id"], request["features"]), None
+        response, error = apply(request["national_id"], request["features"], location), None
     except ApplyError as exc:
         response, error = None, str(exc)
     except Exception as exc:  # noqa: BLE001 - never show a stack trace on stage
@@ -100,11 +125,12 @@ def run_request() -> None:
     slow = None
     if response is not None:
         scorer_ms = float(response["timings_ms"].get("scorer_call", 0.0))
-        is_slow_call, usual = is_slow(scorer_ms)
+        is_slow_call, usual = is_slow(scorer_ms, location)
         if is_slow_call:
             slow = (scorer_ms, usual)
         else:
-            S.bank_scorer_ms = (S.bank_scorer_ms + [scorer_ms])[-20:]
+            history = S.bank_scorer_ms.get(location, [])
+            S.bank_scorer_ms = {**S.bank_scorer_ms, location: (history + [scorer_ms])[-20:]}
         S.bank_result = {"response": response, "request": request, "slow": slow}
     S.bank_error = error
     S.bank_request = None
@@ -131,8 +157,9 @@ if "bank_gen" not in S:
     S.bank_gen = 0
     S.bank_busy = False
     S.bank_request = None
-    S.bank_scorer_ms = []
+    S.bank_scorer_ms = {}
     S.bank_applicant = 0
+    S.bank_sigmoid_location = "bank"
     S.bank_result = None
     S.bank_error = None
 
@@ -148,6 +175,20 @@ with left:
         on_change=on_applicant_change,
         disabled=S.bank_busy,
         help="Fills the form. Every field can still be edited.",
+    )
+    st.radio(
+        "Sigmoid location",
+        options=SIGMOID_LOCATIONS,
+        format_func=SIGMOID_LOCATION_LABELS.get,
+        key="bank_sigmoid_location",
+        on_change=on_applicant_change,
+        disabled=S.bank_busy,
+        horizontal=True,
+        help=(
+            "At the bank: the scorer returns the encrypted logit and the bank applies the "
+            "exact sigmoid. At the scorer: the scorer also evaluates a degree-5 polynomial "
+            "sigmoid on the ciphertext, so the bank decrypts a probability and never has a logit."
+        ),
     )
     with st.form("bank_form", border=True):
         current = APPLICANTS[S.bank_applicant]
@@ -189,17 +230,41 @@ with right:
         st.info("Pick an applicant and press **Request score**.")
     else:
         resp, req = S.bank_result["response"], S.bank_result["request"]
+        location = resp.get("sigmoid_location", req["sigmoid_location"])
+        poly = location == "scorer"
         color, icon, word = DECISION_STYLE[resp["decision"]]
-        st.caption(f"Result for **{applicant_name(req)}**")
+        st.caption(f"Result for **{applicant_name(req)}** · Sigmoid: **{SIGMOID_LOCATION_LABELS[location]}**")
         st.markdown(f"# :{color}-background[{icon} {word}]")
-        st.metric("Probability of default", f"{resp['probability_of_default']:.2%}")
+        if poly:
+            st.metric(
+                "Probability of default (approximate)", f"{resp['probability_of_default']:.2%}",
+                help=(f"Degree-5 polynomial instead of the exact sigmoid: up to "
+                      f"{POLY_MAX_ERROR_TEXT} off on the test rows. The decision is exact."),
+            )
+        else:
+            st.metric("Probability of default", f"{resp['probability_of_default']:.2%}")
         lo, hi = THRESHOLDS["approve_below"], THRESHOLDS["reject_from"]
-        st.markdown(
+        bands = (
             f"**Approve** below {lo:.0%} · **Review** from {lo:.0%} to under {hi:.0%} · "
             f"**Reject** from {hi:.0%}.  \n"
-            f"The thresholds are the bank's own policy. The scorer returned only an "
-            f"encrypted logit; the bank decrypted it and applied the sigmoid itself."
+            f"The thresholds are the bank's own policy. "
         )
+        if poly:
+            st.markdown(
+                bands
+                + f"The scorer evaluated a degree-5 polynomial in place of the sigmoid and returned "
+                f"an encrypted probability; the bank decrypted it, clamped it to [0, 1] and compared "
+                f"it with its thresholds mapped through the same polynomial, so the decision equals "
+                f"the exact sigmoid's. The probability shown is approximate (up to "
+                f"{POLY_MAX_ERROR_TEXT} off the exact sigmoid on the test rows). "
+                f"The bank never had a logit."
+            )
+        else:
+            st.markdown(
+                bands
+                + "The scorer returned only an encrypted logit; the bank decrypted it and "
+                "applied the sigmoid itself."
+            )
 
         with st.container(border=True):
             st.subheader("What left the bank")
@@ -211,7 +276,7 @@ with right:
                     f"  `{resp['pseudonym']}`\n"
                     f"- **Encrypted features:** CKKS ciphertext, "
                     f"{resp['ciphertext_bytes'] / 1000:,.1f} KB\n"
-                    f"- **Came back:** encrypted logit, "
+                    f"- **Came back:** {'encrypted probability' if poly else 'encrypted logit'}, "
                     f"{resp['encrypted_logit_bytes'] / 1000:,.1f} KB"
                 )
             with kept:
@@ -224,14 +289,15 @@ with right:
                     f"| Feature | Value |\n|---|---|\n{rows}"
                 )
             st.caption(
-                "The bank's public HE context (about 2.9 MB, no secret key) goes to the "
-                "scorer once, when the bank registers, not with each request."
+                f"The bank's public HE context ({CONTEXT_SIZE_TEXT[location]}, no secret key) goes to "
+                f"the scorer once per mode, when the bank registers, not with each request."
             )
 
             st.markdown("**Timings**")
             timings = resp["timings_ms"]
             lines = "\n".join(
-                f"| {label} | {timings[key]:,.1f} ms |" for key, label in STEP_LABELS if key in timings
+                f"| {label} | {timings[key]:,.1f} ms |"
+                for key, label in STEP_LABELS[location] if key in timings
             )
             st.markdown(f"| Step | Time |\n|---|---:|\n{lines}")
             if S.bank_result["slow"]:

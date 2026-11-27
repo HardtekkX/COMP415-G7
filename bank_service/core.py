@@ -69,7 +69,16 @@ def sigmoid(z: float) -> float:
 
 
 class OutsidePolyDomain(ValueError):
-    """A scaled feature lies outside the range poly mode supports."""
+    """A scaled feature lies outside the range poly mode supports.
+
+    `features` names the offending features (names only, never values) and
+    `limit` is the bound on |scaled value|.
+    """
+
+    def __init__(self, features: list[str], limit: float):
+        super().__init__("applicant is outside the range the scorer-side sigmoid supports")
+        self.features = features
+        self.limit = limit
 
 
 def make_pseudonym(hmac_key: bytes, national_id: str) -> str:
@@ -146,8 +155,9 @@ class Bank:
         if self.poly is not None and np.max(np.abs(x)) > self.poly.max_abs_scaled_feature:
             # Beyond the domain the logit could leave the range CKKS decrypts
             # correctly with the poly chain, and the result would be garbage.
+            limit = self.poly.max_abs_scaled_feature
             raise OutsidePolyDomain(
-                "applicant is outside the range the scorer-side sigmoid supports"
+                [n for n, v in zip(self.preprocessing.feature_order, x) if abs(v) > limit], limit
             )
         lap("prepare")
         ciphertext = he.encrypt_vector(self.keys.he_context, x)

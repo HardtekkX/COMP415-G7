@@ -70,8 +70,8 @@ rotation steps the sum needs (derived from the vector length), scorer context
 without secret key, public key or relinearisation keys. Lives in `common/he.py`;
 `USE_MINIMAL_GALOIS_KEYS=false` falls back to TenSEAL's `generate_galois_keys()`.
 Measured for 10 features: context 2.9 MB (one-off), ciphertext 235 KB, logit
-error about 1e-6, about 4 ms per score in-process (about 6.4 ms median as
-measured by the running service, see `evaluation/results.md`). This is the
+error about 1e-6, about 4 ms per score in-process (about 6.6 ms median as
+measured by the running service, with masking; see `evaluation/results.md`). This is the
 `"logit"` HE profile, used when `sigmoid_location = "bank"` (default).
 
 Poly mode (`sigmoid_location = "scorer"` in `bank_service/config.toml`, env
@@ -83,8 +83,12 @@ folded into weights and bias), then masks slots 1.. in [-2^8, 2^8]. The bank
 clamps to [0, 1] and uses thresholds mapped through the polynomial (exact
 sigmoid decisions for every logit, since p is strictly increasing), records
 `sigmoid_location` with each decision, and refuses applicants with a scaled
-feature outside [-6, 6] (422). Measured: error vs the plaintext polynomial at
-most 5.4e-5, about 90 ms per score, context 13.6 MB. The scorer reads a
+feature outside [-6, 6] (422). Measured (`evaluation/results.md`, 300 rows):
+error vs the plaintext polynomial at most 4.2e-5 (5.4e-5 over 13 key sets), up
+to 0.012 off the exact sigmoid, 300/300 decisions, about 92 ms scorer compute
+per score, context 13.6 MB, ciphertext 437 KB, reply 94 KB. `POST /apply` takes
+an optional `sigmoid_location` that overrides the config per request (the UI's
+toggle); the bank builds the other mode's keys on first use. The scorer reads a
 context's profile from its parameters and answers 409 to a `POST /score` with
 the other `profile`. Bank keys and cached context_id per profile (`keys/`,
 `keys/poly/`), one HMAC key.
@@ -127,7 +131,7 @@ training/           train.py; artifacts/: model.json (scorer), preprocessing.jso
 ui/                 Streamlit app (app.py): Home, Bank, Scorer and Comparison pages in views/;
                     demo_applicants.py writes the git-ignored demo_applicants.json
 scripts/            setup_demo.py: training, then demo applicants
-evaluation/         run.py (measurements over test_split.csv); results.json, results.md
+evaluation/         run.py (measurements over test_split.csv, both modes); results.json, results.md
 notebooks/          he_spike.py (first TenSEAL test), he_params.py (CKKS parameter measurements),
                     sigmoid_poly_spike.py (evidence for the poly-mode parameters)
 tests/              unit, UI and end-to-end tests

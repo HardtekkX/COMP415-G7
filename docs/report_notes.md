@@ -43,6 +43,15 @@ Material for the report that is not in the plan or the README.
     not stop it. Poly mode (sigmoid at the scorer) does not even slow it: the
     polynomial is public and strictly increasing, so the bank inverts it and
     gets the logit back to about 2e-4.
+  - *Masking strength differs by mode.* With the sigmoid at the bank the mask
+    is uniform in [-2^20, 2^20] over slot values of at most about 4.4
+    (statistical distance about 4e-6 per slot). With the sigmoid at the scorer
+    it is only [-2^8, 2^8] over values of about 1.1 (about 4e-3 per slot),
+    because the poly chain ends in a 40-bit prime at scale 2^34 and a larger
+    mask breaks decryption. Both stop the single-reply attack in tests.
+    Neither mode resists model extraction with about 11 chosen queries: in bank
+    mode the bank reads the logit directly, in poly mode it inverts the public,
+    strictly increasing polynomial to get the logit back.
   - So the precise claim is: *the bank cannot recover the weights from a
     single response, and the bank service never reads `model.json`*. Not "the
     bank cannot learn the weights".
@@ -72,9 +81,13 @@ Material for the report that is not in the plan or the README.
   bank inverts it (see above). The probability shown is the polynomial, up to
   0.012 off the true sigmoid on the test rows and clamped to [0, 1] beyond
   about |z| = 4.9.
-- **Cost.** About 90 ms scorer compute per score instead of about 5 ms;
-  public context 13.6 MB instead of 2.9 MB (relinearisation keys and a
-  longer chain); ciphertext about 436 KB instead of 235 KB; reply about 94 KB.
+- **Cost** (`evaluation/results.md`, 300 rows). Scorer HE compute 92 ms
+  median instead of 6.6 ms; 112 ms per applicant inside the bank instead of
+  18 ms; public context 13.6 MB instead of 2.9 MB (relinearisation keys and a
+  longer chain); ciphertext 437 KB instead of 235 KB; reply 94 KB instead of
+  131 KB. The first request takes about 1.7 s (the bank creates its poly keys
+  and registers the larger context). HE error against the plaintext polynomial
+  at most 4.2e-5 in that run; up to 0.012 off the exact sigmoid.
 - **Input domain.** With the poly chain the last prime is 40 bits at scale
   2^34. Measured: decryption is correct (relative error about 1e-4) up to
   |z| of about 35, degrades at 40 and is garbage at 64, which the bank's own
@@ -97,13 +110,13 @@ Material for the report that is not in the plan or the README.
   likely a little optimistic.
 - **CKKS is approximate.** Wrong parameters give wrong scores or low security.
   With the chosen parameters (N=8192, chain [60, 40, 60], scale 2^40) the
-  largest probability error over all 300 test rows is 3.9e-7 in the committed
-  run (`evaluation/results.json`), and all 300 decisions agree with plaintext
-  scoring. The maximum depends on the key set: 30-row runs with fresh keys gave
-  1.7e-7 to 6.1e-7.
+  largest probability error over all 300 test rows is 2.6e-7 in the committed
+  run (`evaluation/results.json`, masking included), and all 300 decisions
+  agree with plaintext scoring. The maximum depends on the key set: runs with
+  fresh keys have given 5e-8 to 7.2e-7.
 - **The logit error is a near-constant offset per key set, not random noise.**
-  In the committed run over all 300 test rows the decrypted logit was above the
-  exact plaintext logit every time, by 1.0e-6 to 1.75e-6 (mean 1.38e-6, standard
+  In the committed run over all 300 test rows the decrypted logit was below the
+  exact plaintext logit every time, by 0.73e-6 to 1.50e-6 (mean −1.13e-6, standard
   deviation 1.7e-7). The offset is fixed by the key set, not by the
   applicant: it varies by key set, a few e-6 at most, either sign (fresh key
   sets on 27 November gave means from −3.3e-6 to +1.1e-6, some near zero).

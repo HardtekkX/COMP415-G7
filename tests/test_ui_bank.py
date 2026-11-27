@@ -21,6 +21,7 @@ DEMO = json.loads(ui.client.DEMO_APPLICANTS_PATH.read_text()) if ui.client.DEMO_
 pytestmark = pytest.mark.skipif(DEMO is None, reason="needs ui/demo_applicants.json (python -m ui.demo_applicants)")
 
 PSEUDONYM = "ab" * 32
+POLY_SHIFT = 0.004       # the polynomial is a little off the exact sigmoid
 NORMAL_TIMINGS = {"prepare": 0.1, "encrypt": 4.0, "scorer_call": 13.0, "decrypt": 0.5, "total": 17.6}
 
 
@@ -50,14 +51,18 @@ class FakeBank:
         timings = dict(NORMAL_TIMINGS)
         if self.scorer_ms:
             timings["scorer_call"] = self.scorer_ms.pop(0)
+        poly = body.get("sigmoid_location") == "scorer"
+        if poly:
+            timings["scorer_call"] = 101.0
         return httpx.Response(200, json={
             "pseudonym": PSEUDONYM,
-            "probability_of_default": applicant["plaintext_probability"],
+            "probability_of_default": applicant["plaintext_probability"] + (POLY_SHIFT if poly else 0.0),
             "decision": applicant["expected_decision"],
-            "logit": 0.0,
-            "ciphertext_bytes": 235_123,
-            "encrypted_logit_bytes": 117_456,
+            "logit": None if poly else 0.0,
+            "ciphertext_bytes": 436_789 if poly else 235_123,
+            "encrypted_logit_bytes": 94_321 if poly else 117_456,
             "timings_ms": timings,
+            "sigmoid_location": body.get("sigmoid_location") or "bank",
         })
 
 
@@ -124,7 +129,8 @@ def test_each_decision_renders_label_probability_and_what_left(fake_bank, decisi
     applicant = DEMO["applicants"][index]
     at = submit(pick(open_page(), index))
 
-    assert fake_bank.requests == [{"national_id": applicant["national_id"], "features": applicant["features"]}]
+    assert fake_bank.requests == [{"national_id": applicant["national_id"], "features": applicant["features"],
+                                   "sigmoid_location": "bank"}]
     color, word = {"approve": ("green", "Approve"), "review": ("orange", "Review"),
                    "reject": ("red", "Reject")}[decision]
     text = page_text(at)
@@ -264,6 +270,74 @@ def test_invalid_national_id_sends_nothing(fake_bank):
     submit(at)
     assert "exactly 11 digits" in at.error[0].value
     assert not fake_bank.requests
+
+
+# --- Sigmoid location toggle (poly mode) ------------------------------------------
+
+def set_location(at: AppTest, location: str) -> AppTest:
+    at.radio(key="bank_sigmoid_location").set_value(location).run()
+    assert not at.exception, at.exception
+    return at
+
+
+def test_toggle_defaults_to_bank_and_is_sent_with_each_request(fake_bank):
+    at = open_page()
+    assert at.radio(key="bank_sigmoid_location").value == "bank"
+    submit(set_location(at, "scorer"))
+    submit(set_location(at, "bank"))
+    assert [r["sigmoid_location"] for r in fake_bank.requests] == ["scorer", "bank"]
+
+
+def test_poly_mode_shows_mode_approximate_probability_and_no_logit(fake_bank):
+    index = 2
+    applicant = DEMO["applicants"][index]
+    at = submit(set_location(pick(open_page(), index), "scorer"))
+    text = page_text(at)
+    assert "Sigmoid: **At the scorer (degree-5 polynomial)**" in text
+    [metric] = at.metric
+    assert metric.label == "Probability of default (approximate)"
+    assert metric.value == f"{applicant['plaintext_probability'] + POLY_SHIFT:.2%}"
+    assert "approximate (up to about 0.012 off the exact sigmoid" in text
+    assert "never had a logit" in text
+    assert "logit" not in metric.label.lower() and "Logit" not in text
+    assert "**Came back:** encrypted probability, 94.3 KB" in sent_markdown(at)
+    assert "| Scorer call (network + encrypted dot product + polynomial) | 101.0 ms |" in text
+    assert "| Decrypt, clamp, decision |" in text
+    assert "about 13.6 MB" in text
+    assert "one-time key registration" not in text       # 101 ms is normal for this mode
+
+
+def test_bank_mode_shows_mode_and_exact_probability(fake_bank):
+    at = submit(open_page())
+    text = page_text(at)
+    assert "Sigmoid: **At the bank (exact sigmoid)**" in text
+    assert at.metric[0].label == "Probability of default"
+    assert "**Came back:** encrypted logit" in sent_markdown(at)
+    assert "approximate" not in text
+
+
+def test_switching_mode_clears_the_result(fake_bank):
+    at = submit(open_page())
+    assert at.metric
+    set_location(at, "scorer")
+    assert not at.metric
+
+
+def test_poly_input_guard_shows_a_clear_message(fake_bank):
+    fake_bank.status = 422
+    fake_bank.body = {"detail": "applicant is outside the range the scorer-side sigmoid supports",
+                      "reason": "outside_poly_domain", "max_abs_scaled_feature": 6.0,
+                      "fields": ["body.features.duration_months"]}
+    at = open_page()
+    field(at, "duration_months").set_value(120)
+    submit(set_location(at, "scorer"))
+    assert not at.exception
+    [error] = at.error
+    assert "cannot be scored with the sigmoid at the scorer" in error.value
+    assert "Loan duration (months)" in error.value
+    assert "[-6, 6]" in error.value and "*At the bank*" in error.value
+    assert "Traceback" not in error.value and "120" not in error.value
+    assert not at.metric and not at.session_state["bank_busy"]
 
 
 # --- ui/features.py stays in step with the bank's schema and the training codes -------

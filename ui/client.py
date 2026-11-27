@@ -103,6 +103,16 @@ APPLY_RESPONSE_FIELDS = {
     "encrypted_logit_bytes", "timings_ms",
 }
 
+# Where the sigmoid runs (POST /apply sigmoid_location).
+SIGMOID_LOCATIONS = ("bank", "scorer")
+SIGMOID_LOCATION_LABELS = {
+    "bank": "At the bank (exact sigmoid)",
+    "scorer": "At the scorer (degree-5 polynomial)",
+}
+# Measured on the 300 test rows: the polynomial is up to about 0.012 off the
+# exact sigmoid (evaluation/results.md). Decisions are exact.
+POLY_MAX_ERROR_TEXT = "about 0.012"
+
 
 class ApplyError(Exception):
     """POST /apply failed. The message is safe to show on screen as Markdown."""
@@ -117,13 +127,16 @@ def _field_label(loc: str) -> str:
     return BY_NAME[name].label if name in BY_NAME else loc
 
 
-def apply(national_id: str, features: dict[str, int]) -> dict:
+def apply(national_id: str, features: dict[str, int], sigmoid_location: str = "bank") -> dict:
     """Score one applicant through the bank. Returns the ApplyResponse JSON.
 
+    sigmoid_location "bank" or "scorer" picks the mode for this request.
     Raises ApplyError with a readable message for every failure, never with
     the request body (it holds the national ID and the features).
     """
-    body = {"national_id": national_id, "features": features}
+    if sigmoid_location not in SIGMOID_LOCATIONS:
+        raise ValueError(f"sigmoid_location must be one of {SIGMOID_LOCATIONS}")
+    body = {"national_id": national_id, "features": features, "sigmoid_location": sigmoid_location}
     try:
         with httpx.Client(transport=_TRANSPORT, timeout=APPLY_TIMEOUT_S) as http:
             resp = http.post(f"{BANK.url}/apply", json=body)
@@ -144,6 +157,7 @@ def apply(national_id: str, features: dict[str, int]) -> dict:
             data = None
         if not isinstance(data, dict) or not APPLY_RESPONSE_FIELDS <= data.keys():
             raise ApplyError("**The bank service sent a response the UI does not understand.**")
+        data.setdefault("sigmoid_location", sigmoid_location)
         return data
     if resp.status_code == 502:
         raise ApplyError(
@@ -152,10 +166,25 @@ def apply(national_id: str, features: dict[str, int]) -> dict:
         )
     if resp.status_code == 422:
         try:
-            fields = resp.json().get("fields", [])
+            data = resp.json()
         except ValueError:
-            fields = []
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        fields = data.get("fields", [])
         names = ", ".join(_field_label(f) for f in fields) or "unknown fields"
+        if data.get("reason") == "outside_poly_domain":
+            limit = data.get("max_abs_scaled_feature", 6.0)
+            raise ApplyError(
+                f"**This applicant cannot be scored with the sigmoid at the scorer.** "
+                f"Out of range: {names}.\n\n"
+                f"The scorer-side polynomial is only safe for applicants whose features, "
+                f"after the bank's scaling, all lie within [-{limit:g}, {limit:g}] (the "
+                f"training data goes up to about 5.3). Further out, the encrypted result "
+                f"could overflow and decrypt to a wrong value, so the bank refuses rather "
+                f"than guess. Nothing was sent to the scorer.\n\n"
+                f"Switch **Sigmoid location** to *At the bank* to score this applicant "
+                f"with the exact sigmoid, or bring the value closer to typical ones."
+            )
         raise ApplyError(f"**The bank rejected the application as invalid:** {names}.")
     raise ApplyError(f"**The bank service returned HTTP {resp.status_code}.**")
 

@@ -33,6 +33,8 @@ class ApplicantFeatures(_Model):
 class ApplyRequest(_Model):
     national_id: NationalId
     features: ApplicantFeatures
+    # Where the sigmoid runs for this request; None: sigmoid_location from config.toml.
+    sigmoid_location: Literal["bank", "scorer"] | None = None
 
 
 class ApplyResponse(_Model):

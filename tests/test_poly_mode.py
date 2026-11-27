@@ -438,3 +438,44 @@ def test_bank_mode_is_unchanged(tmp_path, module_scorer):
     assert result.decision == EXACT.decide(result.probability_of_default)
     assert sorted(p.name for p in cfg.keys_dir.iterdir()) == [
         "he_context.seal", "hmac.key", "meta.json", "public_context.seal", "scorer_context.json"]
+
+
+# --- POST /apply picks the mode per request (the UI's toggle) ----------------------
+
+def test_apply_sigmoid_location_overrides_config_per_request(keys_dir, module_scorer):
+    api = TestClient(create_bank_app(_config(keys_dir, "bank"), http=module_scorer))
+    body = {"national_id": FAKE_ID, "features": FEATURES}
+    assert api.post("/apply", json=body).json()["sigmoid_location"] == "bank"          # config default
+    poly = api.post("/apply", json={**body, "sigmoid_location": "scorer"}).json()
+    assert poly["sigmoid_location"] == "scorer" and poly["logit"] is None
+    exact = api.post("/apply", json={**body, "sigmoid_location": "bank"}).json()
+    assert exact["sigmoid_location"] == "bank" and exact["logit"] is not None
+    assert poly["decision"] == exact["decision"]
+    assert poly["pseudonym"] == exact["pseudonym"]
+    assert set(api.app.state.banks) == {"bank", "scorer"}
+    assert api.post("/apply", json={**body, "sigmoid_location": "nowhere"}).status_code == 422
+
+
+def test_poly_guard_422_names_features_but_not_values(keys_dir, module_scorer):
+    api = TestClient(create_bank_app(_config(keys_dir, "bank"), http=module_scorer))
+    outside = {**FEATURES, "duration_months": 120, "credit_amount": 900_000}
+    resp = api.post("/apply", json={"national_id": FAKE_ID, "features": outside, "sigmoid_location": "scorer"})
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["reason"] == "outside_poly_domain"
+    assert body["max_abs_scaled_feature"] == POLY.max_abs_scaled_feature
+    assert body["fields"] == ["body.features.duration_months", "body.features.credit_amount"]
+    assert "120" not in resp.text and "900" not in resp.text and FAKE_ID not in resp.text
+
+
+def test_demo_applicants_and_test_rows_are_inside_the_poly_domain():
+    rows = []
+    demo = REPO_ROOT / "ui" / "demo_applicants.json"
+    if demo.exists():
+        rows += [a["features"] for a in json.loads(demo.read_text())["applicants"]]
+    if TEST_SPLIT.exists():
+        rows += [{k: r[k] for k in PRE.feature_order} for _, r in pd.read_csv(TEST_SPLIT).iterrows()]
+    if not rows:
+        pytest.skip("needs training and demo applicants")
+    worst = max(np.max(np.abs(PRE.transform(f))) for f in rows)
+    assert worst <= POLY.max_abs_scaled_feature, worst

@@ -48,7 +48,7 @@ python -m bank_service.cli --row-id 690
 ```
 
 It prints the encrypted-path probability next to the plaintext one from
-training (difference at most about 3e-7) and the decision. Or call the bank's API
+training (difference below 1e-6) and the decision. Or call the bank's API
 (the national ID is fake; real T.C. numbers never start with 0):
 
 ```bash
@@ -67,18 +67,23 @@ applicants created (`python scripts/setup_demo.py`):
 streamlit run ui/app.py     # UI_BANK_URL / UI_SCORER_URL override the service URLs
 ```
 
-- **Bank**: pick or edit an applicant, get the decision, and see exactly what
-  left the bank (pseudonym, ciphertext size) next to what stayed.
+- **Bank**: pick or edit an applicant, choose where the sigmoid runs (at the
+  bank, exact; or at the scorer, degree-5 polynomial), get the decision with its
+  mode, and see exactly what left the bank (pseudonym, ciphertext size) next to
+  what stayed. With the sigmoid at the scorer there is no logit and the
+  probability is marked approximate; an applicant outside the polynomial's
+  input range gets an explanation instead of a score.
 - **Scorer**: everything the scoring service sees and nothing else: recent
-  requests (time, pseudonym, context ID, ciphertext size, compute time), the
+  requests (time, pseudonym, context ID, profile, whether an encrypted logit or
+  an encrypted probability went back, ciphertext size, compute time), the
   SHA-256 fingerprint and a 64-character base64 slice from the middle of a
   selected ciphertext and its encrypted result, and the
   registered public contexts. Needs the scorer's demo endpoints, which are on
   unless it was started with `SCORER_DEMO_ENDPOINTS=false`.
-- **Comparison**: the six demo applicants scored through the encrypted path
-  next to their plaintext probability from training: the difference, whether
-  the decisions match, ciphertext size against plain JSON, and a timing
-  breakdown. **Run all six** fills a table.
+- **Comparison**: for one demo applicant, the exact sigmoid and the
+  polynomial in plaintext next to the encrypted results with the sigmoid at
+  the bank and at the scorer, the decision under each, and sizes and timings
+  for both modes. **Run all six** fills a table for every demo applicant.
 
 Good to know:
 - The bank's first run creates `bank_service/keys/` (HE secret key, HMAC key).
@@ -91,21 +96,22 @@ Good to know:
 
 ## Status
 
-As of 17 November 2026. Built and tested (169 tests):
+As of 27 November 2026. Built and tested (262 tests):
 
 | Part | Where | Key numbers |
 |---|---|---|
 | Model | `training/` | 10 features, test accuracy 0.760 (baseline 0.700), AUC 0.770 |
 | CKKS setup | `common/he.py` | N=8192, chain [60, 40, 60], scale 2^40, minimal rotation keys |
-| Scoring service | `scoring_service/` | about 6.4 ms median per encrypted score as measured by the running service (about 4 ms in-process); public context 2.9 MB, sent once |
-| Bank service + CLI | `bank_service/` | ciphertext 235 KB per request; about 19 ms per applicant inside the bank, 22 ms client round trip (median, one laptop) |
+| Scoring service | `scoring_service/` | about 6.6 ms median per encrypted score as measured by the running service, masking included (about 4 ms in-process); public context 2.9 MB, sent once |
+| Bank service + CLI | `bank_service/` | ciphertext 235 KB per request; about 18 ms per applicant inside the bank, 20 ms client round trip (median, one laptop) |
+| Poly mode | `common/sigmoid_poly.json`, `common/he.py` | sigmoid at the scorer: 92 ms scorer compute, 112 ms inside the bank, context 13.6 MB, ciphertext 437 KB; 300/300 decisions agree |
 | End to end | `tests/test_e2e.py` | 20 applicants, all decisions agree |
-| Evaluation | `evaluation/` | all 300 test rows: 300/300 decisions agree, max probability error 3.9e-7; table in [evaluation/results.md](evaluation/results.md) |
-| Demo screens | `ui/` | Bank, Scorer, Comparison (Streamlit, HTTP only); six demo applicants agree on every decision |
+| Evaluation | `evaluation/` | all 300 test rows in both modes: 300/300 decisions agree in each, max HE error 2.6e-7 (sigmoid at the bank) and 4.2e-5 against the plaintext polynomial (at the scorer); table in [evaluation/results.md](evaluation/results.md) |
+| Demo screens | `ui/` | Bank (with a sigmoid-location toggle), Scorer, Comparison (both modes side by side) (Streamlit, HTTP only); six demo applicants agree on every decision in both modes |
 
 The remaining error is not random noise: within one key set the decrypted logit
 is off from the exact plaintext logit by almost the same amount on every row
-(1.4e-6 above it in the committed run, spread 1.7e-7). The offset varies by key
+(1.1e-6 below it in the committed run, spread 1.7e-7). The offset varies by key
 set: a few e-6 at most, either sign, sometimes near zero.
 
 Poly mode (`sigmoid_location = "scorer"` in `bank_service/config.toml` or
@@ -114,7 +120,7 @@ sigmoid to the scorer as a public degree-5 polynomial, so the bank decrypts a
 probability instead of the logit. Decisions equal the exact sigmoid's (the
 polynomial is strictly increasing and the bank maps its thresholds through it);
 the shown probability is approximate (up to 0.012 off on the test rows). It
-costs about 90 ms per score and a 13.6 MB context, refuses applicants with a
+costs about 92 ms scorer compute per score and a 13.6 MB context, refuses applicants with a
 scaled feature outside [-6, 6], and does not make model extraction harder. See
 "Poly mode" in [PROJECT_PLAN.md](PROJECT_PLAN.md).
 

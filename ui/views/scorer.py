@@ -1,8 +1,8 @@
 """Scorer screen: exactly what the scoring service received and returned.
 
 Built only from the scorer's GET /activity and GET /contexts/summary, which
-carry what the scorer may log (pseudonyms, context IDs, sizes, timings,
-timestamps) plus, per ciphertext, a 64-character base64 slice from its middle
+carry what the scorer may log (pseudonyms, context IDs, HE profile names,
+sizes, timings, timestamps) plus, per ciphertext, a 64-character base64 slice from its middle
 and a SHA-256 fingerprint. The page reads no local files
 and never calls the bank, so it cannot show plaintext even by mistake.
 """
@@ -19,7 +19,8 @@ NOT_HELD = [
     "names",
     "national IDs (only a keyed HMAC pseudonym, which it cannot reverse)",
     "feature values (only CKKS ciphertext)",
-    "the score: the logit it returns stays encrypted, and only the bank can decrypt it",
+    "the score: what it returns (an encrypted logit, or an encrypted probability when the "
+    "sigmoid runs here) stays encrypted, and only the bank can decrypt it",
     "the decision (approve / review / reject is the bank's own policy)",
 ]
 
@@ -30,6 +31,15 @@ def local_time(iso: str, with_ms: bool = True) -> str:
     except ValueError:
         return iso
     return t.strftime("%H:%M:%S.%f")[:-3] if with_ms else t.strftime("%H:%M:%S")
+
+
+# The reply in each HE profile: "logit" returns w . x + b, "poly" the polynomial sigmoid of it.
+RESULT_LABEL = {"logit": "encrypted logit", "poly": "encrypted probability"}
+PROFILE_LABEL = {"logit": "logit (sigmoid at the bank)", "poly": "poly (sigmoid here)"}
+
+
+def result_label(record: dict) -> str:
+    return RESULT_LABEL.get(record.get("profile", "logit"), "encrypted result")
 
 
 def kb(n: int) -> str:
@@ -61,7 +71,9 @@ with top_left:
     st.button("🔄 Refresh", key="scorer_refresh")      # any click reruns the page
     contexts = summary["contexts"]
     if contexts:
-        sizes = ", ".join(mb(c["size_bytes"]) for c in contexts)
+        sizes = ", ".join(
+            f"{mb(c['size_bytes'])} ({c.get('profile', 'logit')})" for c in contexts
+        )
         latest = max(c["registered_at"] for c in contexts)
         plural = "context" if summary["count"] == 1 else "contexts"
         st.markdown(
@@ -91,6 +103,8 @@ table = [
         "Time": local_time(r["timestamp"]),
         "Pseudonym": r["pseudonym"][:16] + "…",   # full one in the box below
         "Context ID": r["context_id"],
+        "Profile": PROFILE_LABEL.get(r.get("profile", "logit"), r.get("profile", "")),
+        "Returned": result_label(r),
         "Ciphertext": kb(r["ciphertext_bytes"]),
         "Ciphertext SHA-256": r["ciphertext_sha256"],
         "Compute (ms)": round(r["compute_ms"], 2),
@@ -117,7 +131,8 @@ record = records[index]
 which = "Selected request" if rows else "Newest request (select a row to change)"
 with st.container(border=True):
     st.markdown(
-        f"**{which}:** {local_time(record['timestamp'])}, context `{record['context_id']}`  \n"
+        f"**{which}:** {local_time(record['timestamp'])}, context `{record['context_id']}`, "
+        f"profile **{record.get('profile', 'logit')}**  \n"
         f"Pseudonym `{record['pseudonym']}`"
     )
     st.markdown(
@@ -126,12 +141,12 @@ with st.container(border=True):
     )
     st.code(record["ciphertext_slice"], language=None, wrap_lines=True)
     st.markdown(
-        f"**Encrypted result returned**, SHA-256 `{record['result_sha256']}…`, "
+        f"**Returned: {result_label(record)}**, SHA-256 `{record['result_sha256']}…`, "
         f"64 base64 characters from the middle:"
     )
     st.code(record["result_slice"], language=None, wrap_lines=True)
     st.caption(
         "Encrypted payload, not the serialization header. CKKS encryption is randomised, so "
         "the same applicant scored twice gives different bytes and fingerprints. The scorer "
-        "cannot read either; the decrypted logit exists only at the bank."
+        "cannot read either; the decrypted value (logit or probability) exists only at the bank."
     )
