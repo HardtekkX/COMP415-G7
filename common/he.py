@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import math
 import os
+import secrets
 from collections.abc import Sequence
 
+import numpy as np
 import tenseal as ts
 import tenseal.sealapi as sealapi  # noqa: F401  registers SEAL types (GaloisTool) used below
 
@@ -151,8 +153,14 @@ def encrypted_logit(
     ciphertext: bytes | ts.CKKSVector,
     weights: Sequence[float],
     bias: float,
+    mask: bool = True,
 ) -> bytes:
-    """Scorer side: w . x + b on the ciphertext. Returns the summed logit only."""
+    """Scorer side: w . x + b on the ciphertext. Returns the summed logit only.
+
+    Slot 0 holds the logit; every other slot is masked (mask_extra_slots), so
+    the reply does not carry the partial sums the rotate-and-add leaves there.
+    mask=False exists only so tests can show the leak it closes.
+    """
     enc_x = (
         ciphertext
         if isinstance(ciphertext, ts.CKKSVector)
@@ -160,7 +168,82 @@ def encrypted_logit(
     )
     if enc_x.size() != len(weights):
         raise ValueError(f"ciphertext has {enc_x.size()} slots, model has {len(weights)} weights")
-    return (enc_x.dot(list(map(float, weights))) + float(bias)).serialize()
+    out = enc_x.dot(list(map(float, weights))) + float(bias)
+    return mask_extra_slots(scorer_ctx, out.serialize()) if mask else out.serialize()
+
+
+# --- Masking the slots the bank does not read ---------------------------------
+#
+# The reply is one ciphertext with N/2 = 4096 slots. TenSEAL calls its size 1,
+# but the bank holds the secret key and can decode every slot. TenSEAL's sum
+# rotates by 1, 2, 4, 8 and adds, so slot j holds the partial sum
+# b + sum_{i >= j} w_i x_i (and the slots before slot 0, cyclically, hold
+# prefix sums): adjacent slots differ by w_j x_j, and the bank knows x_j. So
+# before replying, the scorer adds a fresh plaintext that is 0 in slot 0 and
+# uniform in [-MASK_BOUND, MASK_BOUND] in every other slot.
+#
+# MASK_BOUND = 2^20. Lower limit: a uniform mask on [-M, M] hides a value v
+# with statistical distance |v| / M per slot. Partial sums of honestly scaled
+# inputs are at most 4.4 in size over all 1000 German Credit rows, so the
+# distance is about 4e-6 per slot. Upper limit: after the multiply and rescale
+# one 60-bit prime is left at scale 2^40, so decryption needs every
+# coefficient of the plaintext to stay below 2^59 / 2^40 = 2^19 (in slot
+# units). For uniform slot values the coefficients are much smaller than the
+# slots (largest of the 8192 about M / 15), so the limit is M of about 2^23.
+# Measured over the 300 test rows with one key set: M up to 2^20 leaves the
+# slot 0 error exactly as without a mask, 2^22 starts to add error, and 2^24
+# breaks decryption. 2^20 keeps a 16x margin to that.
+#
+# This hides the partial sums of honestly scaled inputs. A bank that sends
+# inflated x (partial sums comparable to M) would learn coarse bounds on them,
+# but it gets the exact logit anyway, and a linear model whose logit is
+# returned can be extracted from about n_features + 1 chosen queries (see
+# docs/report_notes.md). Masking closes the single-response leak only.
+MASK_BOUND = 2.0**20
+_SIZES_ONE = b"\x0a\x01\x01"     # CKKSVectorProto field 1 (packed sizes) = [1]
+
+
+def _sizes_field(n: int) -> bytes:
+    varint = bytearray()
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        varint.append(byte | (0x80 if n else 0))
+        if not n:
+            break
+    return b"\x0a" + bytes([len(varint)]) + bytes(varint)
+
+
+def random_mask(n_slots: int, bound: float = MASK_BOUND) -> list[float]:
+    """0 in slot 0, uniform in [-bound, bound] elsewhere; from the secrets module.
+
+    53 random bits per slot from os.urandom (via secrets), fresh on every call.
+    """
+    raw = np.frombuffer(secrets.token_bytes(8 * n_slots), dtype=np.uint64)
+    unit = (raw >> np.uint64(11)).astype(np.float64) * 2.0**-53      # [0, 1)
+    mask = (2.0 * unit - 1.0) * bound
+    mask[0] = 0.0
+    return mask.tolist()
+
+
+def mask_extra_slots(scorer_ctx: ts.Context, encrypted: bytes, bound: float = MASK_BOUND) -> bytes:
+    """Scorer side: add random_mask() to a serialised size-1 CKKSVector.
+
+    TenSEAL only adds a plaintext of the vector's own size, and a size-1
+    vector's ciphertext() is a copy, so the size recorded in the
+    serialisation is widened to all N/2 slots, the mask added with TenSEAL's
+    own add_plain, and the size set back to 1. Slot 0 and the reply's format
+    and byte size are unchanged.
+    """
+    if not encrypted.startswith(_SIZES_ONE):
+        raise ValueError("expected a serialised CKKSVector of size 1")
+    n_slots = POLY_MODULUS_DEGREE // 2
+    wide = ts.ckks_vector_from(scorer_ctx, _sizes_field(n_slots) + encrypted[len(_SIZES_ONE):])
+    wide.add_(random_mask(n_slots, bound))
+    out = wide.serialize()
+    prefix = _sizes_field(n_slots)
+    if not out.startswith(prefix):
+        raise ValueError("unexpected CKKSVector serialisation")
+    return _SIZES_ONE + out[len(prefix):]
 
 
 def decrypt_logit(bank_ctx: ts.Context, encrypted: bytes) -> float:

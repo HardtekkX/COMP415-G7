@@ -49,7 +49,16 @@ API (see plan; binary values as base64):
   size_bytes, registered_at}]}`.
 
 The scorer returns the summed logit, never element-wise `w_i * x_i` (the bank
-could divide by `x_i` and recover the weights).
+could divide by `x_i` and recover the weights). The reply ciphertext has 4096
+slots and the rotate-and-add sum leaves partial sums in slots 1..; the bank can
+decode all slots, so before replying the scorer adds a fresh random plaintext
+that is 0 in slot 0 and uniform in [-2^20, 2^20] elsewhere
+(`common/he.py: mask_extra_slots`, `tests/test_slot_leak.py`). This stops
+single-response weight recovery, not model extraction: because the bank chooses
+`x` and gets the exact logit of a linear model, about 11 chosen queries
+(features + 1) still reveal the weights and bias. That is out of scope for HE
+(would need rate limiting, auditing, contracts). Do not claim the bank cannot
+learn the weights; the rule that the bank never reads `model.json` stays.
 
 ## CKKS configuration (fixed, see plan)
 

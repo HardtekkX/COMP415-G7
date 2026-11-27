@@ -109,7 +109,14 @@ is off from the exact plaintext logit by almost the same amount on every row
 offset change with each fresh key set (seen from 0.8e-6 to 2.6e-6, either sign).
 
 Security rules covered by tests: the scorer never holds a secret key, the bank
-never reads the weights, neither service logs national IDs or feature values.
+never reads the weights, neither service logs national IDs or feature values,
+and the scorer masks every slot of its reply except slot 0, so the bank cannot
+recover the weights from a single response (`tests/test_slot_leak.py`). This is
+not the same as the bank being unable to learn the weights: the logit of a
+linear model is what the bank decrypts, so about 11 chosen queries
+(features + 1) still extract the model. That is out of scope for HE and would
+need rate limiting, auditing or contracts; see
+[docs/report_notes.md](docs/report_notes.md).
 
 Still open, per [PROJECT_PLAN.md](PROJECT_PLAN.md):
 - Report, slides, two demo rehearsals, backup video.
